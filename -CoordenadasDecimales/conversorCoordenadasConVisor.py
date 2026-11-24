@@ -830,8 +830,8 @@ def build_leaflet_html(records, title="Mapa de Coordenadas GBIF.ES"):
 
 def open_leaflet_popup(records, title="Mapa de Coordenadas GBIF.ES"):
     """
-    Abre el mapa Leaflet en una ventana emergente nativa (si pywebview está disponible)
-    o en el navegador web predeterminado del sistema como alternativa universal.
+    Genera el HTML interactivo de Leaflet y lo abre en el navegador/visor del sistema
+    de forma fiable (incluyendo rutas de usuario con espacios en Windows).
     """
     if not records:
         messagebox.showwarning("Sin datos cartografiables", "No hay coordenadas válidas para representar en el mapa.")
@@ -841,19 +841,14 @@ def open_leaflet_popup(records, title="Mapa de Coordenadas GBIF.ES"):
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".html", prefix="gbif_leaflet_", mode="w", encoding="utf-8")
     tmp.write(html_content)
     tmp.close()
-    file_url = f"file:///{tmp.name.replace(os.sep, '/')}"
 
-    if _WEBVIEW_AVAILABLE:
-        def _launch_wv():
-            try:
-                _webview.create_window(title, url=file_url, width=1020, height=720)
-                _webview.start()
-            except Exception:
-                webbrowser.open(file_url)
-
-        threading.Thread(target=_launch_wv, daemon=True).start()
-    else:
-        webbrowser.open(file_url)
+    try:
+        if sys.platform.startswith("win") and hasattr(os, "startfile"):
+            os.startfile(tmp.name)
+        else:
+            webbrowser.open(f"file://{tmp.name}")
+    except Exception:
+        webbrowser.open(f"file://{tmp.name}")
 
 
 # ============================================================
@@ -890,9 +885,9 @@ def autodetect_csv_schema(filepath, encoding="utf-8", delimiter=",", has_header=
                     return i
         return None
 
-    idx_id = match_header([r"id", "catalog", "occurrence", "codigo", "código", "registro"])
-    idx_lat = match_header([r"lat", "latitude", "latitud", r"y", "northing", "norte"])
-    idx_lon = match_header([r"lon", r"lng", "longitude", "longitud", r"x", "easting", "este"])
+    idx_id = match_header([r"\bid\b", "catalog", "occurrence", "codigo", "código", "registro"])
+    idx_lat = match_header([r"\blat\b", "latitude", "latitud", r"\by\b", "northing", "norte"])
+    idx_lon = match_header([r"\blon\b", r"\blng\b", "longitude", "longitud", r"\bx\b", "easting", "este"])
     idx_single = match_header(["coord", "mgrs", "utm", "georef", "ubicacion", "ubicación"])
     idx_zone = match_header(["zone", "huso", "band", "cuadricula", "cuadrícula", "utm_zone"])
     idx_prec = match_header(["precis", "uncertain", "incertid", "error", "radio", "radius", "accur"])
@@ -996,7 +991,8 @@ class ConversorGBIFApp:
     def __init__(self, root):
         self.root = root
         root.title("Conversor de Coordenadas GBIF.ES + Visor Leaflet")
-        root.geometry("1180x850")
+        root.geometry("1220x880")
+        root.minsize(920, 680)
         root.configure(bg="white")
 
         try:
@@ -1270,7 +1266,7 @@ class ConversorGBIFApp:
 
         tree_container = tk.Frame(preview_frame, bg="white")
         tree_container.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(tree_container, show="headings")
+        self.tree = ttk.Treeview(tree_container, show="headings", height=12)
         sy = ttk.Scrollbar(tree_container, orient="vertical", command=self.tree.yview)
         sx = ttk.Scrollbar(tree_container, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
@@ -1406,7 +1402,7 @@ class ConversorGBIFApp:
         for i in range(max_cols):
             title = self.headers[i] if (self.has_header.get() and i < len(self.headers)) else f"Col {i}"
             self.tree.heading(f"c{i}", text=f"{i}: {title}")
-            self.tree.column(f"c{i}", width=120)
+            self.tree.column(f"c{i}", width=150, minwidth=90, stretch=False)
 
         for item in self.tree.get_children():
             self.tree.delete(item)
@@ -1575,7 +1571,7 @@ class ConversorGBIFApp:
         self.tree["columns"] = [f"c{i}" for i in range(ncols)]
         for i, h in enumerate(headers):
             self.tree.heading(f"c{i}", text=str(h))
-            self.tree.column(f"c{i}", width=130)
+            self.tree.column(f"c{i}", width=160, minwidth=90, stretch=False)
 
         for item in self.tree.get_children():
             self.tree.delete(item)
