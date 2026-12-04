@@ -1,0 +1,15 @@
+class Scoring:
+
+    IDENTIFIER_MATCH = 100.0
+
+    WEBSITE_MATCH = 95.0
+
+    EXACT_NAME_MATCH = 90.0
+
+    NORMALIZED_NAME_MATCH = 80.0
+
+    CITY_MATCH = 20.0
+
+    COUNTRY_MATCH = 10.0
+
+    NO_MATCH = 0.0
