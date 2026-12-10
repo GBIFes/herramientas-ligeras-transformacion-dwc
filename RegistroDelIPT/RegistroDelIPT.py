@@ -1,12 +1,58 @@
 """
 RegistroDelIPT
 ==============
-Descarga los recursos de la instalacion "GBIF Spain IPT" desde el Registro de
-GBIF, completa metadatos mediante endpoints del Registro y GBIF, guarda el
-codigo del dataset (gbif_key) y el nombre del recurso (alias en el IPT),
-permite filtrar por rangos de fechas de publicacion y actualizacion, abrir por
-DOI con doble clic y generar un ZIP con CSV + DwC-A / EML / RTF nombrados
-segun la convencion del IPT (p. ej. eml-cbr-icm-v1.31.xml).
+Aplicación de escritorio (Python + tkinter) para el seguimiento de los
+datasets del IPT de GBIF.es (https://ipt.gbif.es), instalada en el Registro
+de GBIF con la clave 2a3f6a56-7591-4f05-8c4c-a1bb77aa4ea6.
+
+QUÉ HACE EL PROGRAMA
+--------------------
+1. Sincronización: descarga del Registro de GBIF todos los datasets de la
+   instalación y, además, consulta el catálogo HTML del propio IPT
+   (ipt/resource?limit=1000) para obtener el subtipo (que el Registro de
+   GBIF no publica) y añadir los recursos que el registro no indexa
+   (claves internas "ipt:<alias>"). Cada dataset se guarda con su gbif_key,
+   DOI, alias, nombre, versión, tipo, subtipo, organización, licencia,
+   número de registros, fechas (primera publicación, última publicación y
+   renovación) y URLs (recurso, archive, EML y RTF).
+2. Base de datos local (SQLite, registro_ipt.db): conserva el estado entre
+   sesiones y permite actualizaciones incrementales sin perder datos.
+3. DIGITAL.CSIC: consulta el catálogo OAI-PMH de digital.csic.es y marca
+   para cada dataset si está depositado allí (Sí/No) y su fecha de
+   referencia para el informe del CSIC.
+4. Filtros: por fechas de publicación y de actualización (aceptan AAAA,
+   AAAA-MM o AAAA-MM-DD; vacío = extremo abierto) y por estado
+   (NUEVO, REVISADO, SIN CAMBIO, ACTUALIZADO, SIN VERSION). Cuando un
+   dataset no tiene fechas, el estado se deduce de la versión
+   (1.0 = SIN CAMBIO, >1.0 = ACTUALIZADO).
+5. Informes CSIC: botón "Datasets Nuevos y Actualizados" (todos los
+   datasets) y botón "Datasets CSIC" (solo organizaciones del CSIC).
+   Clasificación por fechas respecto a la fecha de referencia
+   (por defecto 2023-04-26):
+     - primera publicación >= referencia  -> nueva incorporación
+       (solo se envía la última versión);
+     - primera publicación < referencia y última > referencia -> actualización;
+     - resto -> no se envía.
+   Genera un ZIP (csic_<fecha>.zip) con los EML renombrados como
+   eml-<alias>-v<version>.xml.
+6. Exportación: CSV y ZIP con los datasets seleccionados en la tabla.
+7. Visualización: panel con gráficos de barras (datasets por año,
+   por organización y por tipo/subtipo) con desplazamiento vertical y
+   horizontal, respetando los filtros activos.
+8. Ayuda: texto integrado con el detalle de fuentes, botones y lógica.
+
+INTERFAZ
+--------
+- Tabla principal con una columna de selección (clic en la cabecera para
+  marcar/desmarcar todas las visibles) y ordenación por cualquier columna.
+- Doble clic sobre un dataset con DOI abre su página de destino.
+- Barra de estado y barra de progreso para las tareas de red, que se
+  ejecutan en segundo plano y pueden cancelarse.
+
+REQUISITOS
+----------
+Solo biblioteca estándar de Python 3.10+ (tkinter, sqlite3, requests no
+es necesario: usa urllib). Ejecutar con:  python RegistroDelIPT.py
 """
 
 from calendar import monthrange
@@ -43,15 +89,18 @@ DB_FILE = APP_DIR / "registro_ipt.db"
 IPT_INSTALLATION_KEY = "2a3f6a56-7591-4f05-8c4c-a1bb77aa4ea6"
 REGISTRY_API = "https://api.gbif.org/v1"
 IPT_BASE_URL = "https://ipt.gbif.es"
-USER_AGENT = "RegistroDelIPT/1.9"
+DIGITAL_CSIC_OAI_BASE = "https://digital.csic.es/oai/request"
+USER_AGENT = "RegistroDelIPT/2.0"
 
 SORTABLE_COLUMNS = {
     "estado": "estado",
+    "digital_csic": "digital_csic COLLATE NOCASE",
     "gbif_key": "gbif_key",
     "alias": "alias COLLATE NOCASE",
     "nombre": "nombre COLLATE NOCASE",
     "version": "version",
     "tipo": "tipo",
+    "subtipo": "subtipo",
     "organizacion": "organizacion COLLATE NOCASE",
     "registros": "COALESCE(registros, -1)",
     "fecha_primera_publicacion": "fecha_primera_publicacion",
@@ -70,6 +119,7 @@ CREATE TABLE IF NOT EXISTS datasets (
     fecha_primera_publicacion TEXT,
     fecha_renovacion TEXT,
     tipo TEXT,
+    subtipo TEXT,
     organizacion TEXT,
     licencia TEXT,
     alias TEXT,
@@ -78,6 +128,8 @@ CREATE TABLE IF NOT EXISTS datasets (
     eml_url TEXT,
     rtf_url TEXT,
     registros INTEGER,
+    digital_csic TEXT,
+    csic_fecha TEXT,
     sincronizado TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_datasets_fpub ON datasets (fecha_publicacion);
@@ -94,6 +146,7 @@ DESIRED_COLUMNS = {
     "fecha_primera_publicacion": "TEXT",
     "fecha_renovacion": "TEXT",
     "tipo": "TEXT",
+    "subtipo": "TEXT",
     "organizacion": "TEXT",
     "licencia": "TEXT",
     "alias": "TEXT",
@@ -102,10 +155,81 @@ DESIRED_COLUMNS = {
     "eml_url": "TEXT",
     "rtf_url": "TEXT",
     "registros": "INTEGER",
+    "digital_csic": "TEXT",
+    "csic_fecha": "TEXT",
     "sincronizado": "TEXT",
 }
 
 DATE_RE = re.compile(r"^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?$")
+
+ROW_IDX = {
+    "gbif_key": 0,
+    "doi": 1,
+    "nombre": 2,
+    "version": 3,
+    "fecha_publicacion": 4,
+    "fecha_primera_publicacion": 5,
+    "fecha_renovacion": 6,
+    "tipo": 7,
+    "subtipo": 8,
+    "organizacion": 9,
+    "licencia": 10,
+    "alias": 11,
+    "resource_url": 12,
+    "archive_url": 13,
+    "eml_url": 14,
+    "rtf_url": 15,
+    "registros": 16,
+    "digital_csic": 17,
+    "csic_fecha": 18,
+    "sincronizado": 19,
+}
+
+REQUIRED_IDX = (
+    ROW_IDX["doi"],
+    ROW_IDX["nombre"],
+    ROW_IDX["version"],
+    ROW_IDX["fecha_publicacion"],
+    ROW_IDX["fecha_primera_publicacion"],
+    ROW_IDX["fecha_renovacion"],
+    ROW_IDX["tipo"],
+    ROW_IDX["organizacion"],
+    ROW_IDX["alias"],
+    ROW_IDX["resource_url"],
+    ROW_IDX["archive_url"],
+    ROW_IDX["eml_url"],
+    ROW_IDX["rtf_url"],
+    ROW_IDX["registros"],
+)
+
+# Orden devuelto por RegistroDatabase.query():
+# 0: estado, 1: digital_csic, 2: gbif_key, 3: alias, 4: nombre,
+# 5: version, 6: tipo, 7: subtipo, 8: organizacion, 9: registros,
+# 10: fecha_primera_publicacion, 11: fecha_publicacion,
+# 12: fecha_renovacion, 13: doi, 14: resource_url, 15: archive_url,
+# 16: eml_url, 17: rtf_url, 18: csic_fecha
+QUERY_ROW_IDX = {
+    "gbif_key": 2,
+    "doi": 13,
+    "nombre": 4,
+    "version": 5,
+    "fecha_publicacion": 11,
+    "fecha_primera_publicacion": 10,
+    "fecha_renovacion": 12,
+    "tipo": 6,
+    "subtipo": 7,
+    "organizacion": 8,
+    "licencia": None,
+    "alias": 3,
+    "resource_url": 14,
+    "archive_url": 15,
+    "eml_url": 16,
+    "rtf_url": 17,
+    "registros": 9,
+    "digital_csic": 1,
+    "csic_fecha": 18,
+    "sincronizado": None,
+}
 
 ZIP_FORMATS = {
     "dwca": {
@@ -125,38 +249,66 @@ ZIP_FORMATS = {
     },
 }
 
-HELP_TEXT = """GUIA RAPIDA - REGISTRO DEL IPT DE GBIF.ES
+HELP_TEXT = """GUIA COMPLETA - REGISTRO DEL IPT DE GBIF.ES
 
-1. FILTROS DE FECHAS (BOTON "FILTRAR")
-   - Solo se aplican al pulsar el boton "Filtrar" (o Enter en un campo de fecha).
-   - Formatos admitidos: AAAA, AAAA-MM o AAAA-MM-DD.
-   - Extremos abiertos: dejar vacia la fecha inicial deja el limite inferior
-     abierto; dejar vacia la fecha final deja el limite superior abierto.
-   - Fechas parciales:
-       * Fecha inicial sin dia (AAAA-MM): primer dia del mes siguiente.
-       * Fecha inicial sin mes ni dia (AAAA): primer dia del anio siguiente.
-       * Fecha final sin dia (AAAA-MM): ultimo dia del mes anterior.
-       * Fecha final sin mes ni dia (AAAA): ultimo dia del anio anterior.
-   - Si todos los campos de fecha estan vacios al pulsar "Filtrar", equivale a
-     limpiar los filtros y muestra todo el catalogo.
-   - Al ejecutar "Filtrar" se reinicia la seleccion manual previa.
+QUE DATOS RECUPERA Y DE DONDE
+  - Registro GBIF (api.gbif.org, instalacion 'GBIF Spain IPT'):
+    los datasets indexados (537). Da codigo, DOI, version, fechas,
+    tipo, organizacion y endpoints. IMPORTANTE: el registro GBIF
+    NO publica el subtipo; por eso la columna Subtipo se rellena
+    desde el propio IPT (ver abajo).
+  - Tabla HTML del IPT (ipt.gbif.es/ipt/resource): los 603 recursos
+    alojados. De ahi salen el SUBTIPO y los ~66 recursos que el
+    registro GBIF no indexa (normalmente metadata-only nunca
+    publicados hacia GBIF); estos se guardan con codigo 'ipt:<alias>'
+    y con las fechas de la tabla del IPT (sin primera publicacion).
+  - DIGITAL.CSIC (OAI-PMH): para marcar si el dataset ya esta
+    depositado (columna Digital-CSIC: Si / No).
 
-2. COLUMNAS Y NOMBRADO DE ARCHIVOS EML
-   - "Nombre del recurso": muestra el identificador corto (alias) del recurso
-     en el IPT (por ejemplo: cbr-icm).
-   - Al descargar metadatos EML en el ZIP, cada archivo se nombra siguiendo
-     el patron: eml-<nombre_del_recurso>-v<version>.xml
-     (por ejemplo: eml-cbr-icm-v1.31.xml).
-
-3. SELECCION MANUAL Y EXPORTACION (CSV / ZIP)
-   - Haz clic en la columna "Seleccion" ([ ● ] / [   ]) para marcar o desmarcar
-     registros individualmente, o usa los botones de seleccion rapida.
-   - "Exportar CSV" y "Generar ZIP" incluyen unicamente los registros marcados.
-
-4. DOBLE CLIC SOBRE UN REGISTRO
-   - Abre el recurso utilizando su DOI (https://doi.org/<doi> o endpoint
-     resuelto a partir del DOI).
+BOTONES
+  - Sincronizar recursos del IPT: descarga el listado GBIF + detalle
+    por dataset + catalogo HTML del IPT (subtipo y recursos solo-IPT)
+    + versiones del RSS + cruce con DIGITAL.CSIC.
+  - Completar huecos: reintenta registros con campos vacios sin
+    sobrescribir datos ya presentes.
+  - Comprobar DIGITAL.CSIC: consulta OAI-PMH de digital.csic.es y
+    actualiza la columna Digital-CSIC (Si / No). Si hay fallo de
+    comunicacion, deja vacio ("") para no inducir a error.
+  - Datasets Nuevos y Actualizados: INFORME GENERAL del IPT. Si el
+    dataset tiene Digital-CSIC = 'No', va a nuevas_incorporaciones;
+    si tiene Digital-CSIC = 'Si' y su fecha del IPT es posterior a
+    la fecha registrada en DIGITAL.CSIC, va a actualizaciones. Si no
+    se pudo verificar en DIGITAL.CSIC (vacio), usa como respaldo la
+    fecha de referencia solicitada en el dialogo.
+  - Datasets CSIC: el mismo informe restringido a los institutos del
+    CSIC. Se identifican porque la organizacion termina en '(CSIC)'
+    (o por la lista de institutos conocidos: EBD, IBB, CEAB, RJB,
+    EEZ, EEZA, CIFOR/INIA, ICM, centros oceanograficos del IEO,
+    IMEDEA, IPE, MNCN, IATS, IREC, ICMAN).
+  - Doble clic sobre un registro: abre el enlace del DOI.
 """
+
+
+def _is_empty(val) -> bool:
+    return val is None or (isinstance(val, str) and not val.strip())
+
+
+def row_is_complete(row: tuple) -> bool:
+    return not any(_is_empty(row[i]) for i in REQUIRED_IDX)
+
+
+def merge_rows(old: tuple, new: tuple) -> tuple:
+    return tuple(
+        new_val if _is_empty(old_val) and not _is_empty(new_val) else old_val
+        for old_val, new_val in zip(old, new)
+    )
+
+
+def row_from_query(qrow: tuple) -> tuple:
+    return tuple(
+        None if QUERY_ROW_IDX[name] is None else qrow[QUERY_ROW_IDX[name]]
+        for name in ROW_IDX
+    )
 
 
 # ------------------------------------------------------------------
@@ -164,15 +316,11 @@ HELP_TEXT = """GUIA RAPIDA - REGISTRO DEL IPT DE GBIF.ES
 # ------------------------------------------------------------------
 
 def _prev_month(year: int, month: int) -> tuple[int, int]:
-    if month == 1:
-        return year - 1, 12
-    return year, month - 1
+    return (year - 1, 12) if month == 1 else (year, month - 1)
 
 
 def _next_month(year: int, month: int) -> tuple[int, int]:
-    if month == 12:
-        return year + 1, 1
-    return year, month + 1
+    return (year + 1, 1) if month == 12 else (year, month + 1)
 
 
 def resolve_start_date(raw: str | None) -> str | None:
@@ -246,6 +394,24 @@ def resolve_end_date(raw: str | None) -> str | None:
     return date(year - 1, 12, 31).isoformat()
 
 
+def parse_reference_date(raw: str | None) -> str:
+    val = (raw or "").strip()
+    m = DATE_RE.match(val)
+    if not m:
+        raise ValueError(
+            f"Fecha de referencia no valida ('{val}'). Use AAAA-MM-DD."
+        )
+    year = int(m.group(1))
+    month = int(m.group(2)) if m.group(2) else 1
+    day = int(m.group(3)) if m.group(3) else 1
+    if not 1 <= month <= 12:
+        raise ValueError(f"Mes no valido en la fecha ('{val}').")
+    try:
+        return date(year, month, day).isoformat()
+    except ValueError as exc:
+        raise ValueError(f"Fecha inexistente ('{val}').") from exc
+
+
 def _norm_date_expr(col: str) -> str:
     return f"SUBSTR(TRIM(COALESCE({col}, '')), 1, 10)"
 
@@ -264,7 +430,13 @@ def _in_range_sql(
 
 def _pub_estado_sql(pub_ini: str | None, pub_fin: str | None) -> tuple[str, dict]:
     if not pub_ini and not pub_fin:
-        return "'CATALOGO'", {}
+        norm_ver = "TRIM(COALESCE(version, ''))"
+        expr = (
+            f"CASE WHEN {norm_ver} = '' THEN 'SIN VERSION' "
+            f"WHEN {norm_ver} IN ('1', '1.0', 'v1.0', 'V1.0') THEN 'SIN CAMBIO' "
+            f"ELSE 'ACTUALIZADO' END"
+        )
+        return expr, {}
 
     params = {"pub_ini": pub_ini, "pub_fin": pub_fin}
     first_in = _in_range_sql(
@@ -291,6 +463,57 @@ def _pub_estado_sql(pub_ini: str | None, pub_fin: str | None) -> tuple[str, dict
 # ------------------------------------------------------------------
 # Utilidades de datos, DOI, endpoints y nombres de salida
 # ------------------------------------------------------------------
+
+CSIC_ORG_KEYWORDS = (
+    "estacion biologica de donana",
+    "institut botanic de barcelona",
+    "instituto botanico de barcelona",
+    "centro de estudios avanzados de blanes",
+    "real jardin botanico",
+    "estacion experimental del zaidin",
+    "estacion experimental de zonas aridas",
+    "ciencias forestales",
+    "recursos fitogeneticos",
+    "ciencias del mar",
+    "ciencias marinas de andalucia",
+    "acuicultura de torre de la sal",
+    "oceanografico",
+    "pirenaico de ecologia",
+    "mediterraneo de estudios avanzados",
+    "ciencias naturales",
+    "cinegeticos",
+)
+
+
+def _norm_text(val: str) -> str:
+    replacements = {
+        "á": "a", "é": "e", "í": "i",
+        "ó": "o", "ú": "u", "à": "a",
+        "è": "e", "ò": "o", "ï": "i",
+        "ü": "u", "ç": "c", "ñ": "n",
+    }
+    lower = (val or "").lower()
+    return "".join(
+        replacements.get(ch, ch) for ch in lower
+    )
+
+
+def is_csic_organization(organizacion: str | None) -> bool:
+    """
+    True si la organizacion pertenece al CSIC. Regla
+    principal: nombre con '(CSIC)'. Respaldo: lista de
+    institutos CSIC conocidos (por si el nombre cambia).
+    """
+    norm = _norm_text(organizacion or "")
+
+    if not norm:
+        return False
+
+    if "(csic)" in norm or "csic_" in norm:
+        return True
+
+    return any(kw in norm for kw in CSIC_ORG_KEYWORDS)
+
 
 def clean_doi(raw_doi: str | None) -> str | None:
     if not raw_doi:
@@ -345,10 +568,6 @@ def build_eml_filename(
     version: str | None,
     fallback_id: str | None = None,
 ) -> str:
-    """
-    Construye el nombre de archivo EML:
-    eml-<nombre_del_recurso>-v<version>.xml (ej: eml-cbr-icm-v1.31.xml)
-    """
     res_name = _sanitize_filename_part(resource_alias or fallback_id or "recurso")
     ver_tag = _sanitize_filename_part(format_version_tag(version))
     if ver_tag:
@@ -446,6 +665,44 @@ def extract_alias_from_eml(xml_bytes: bytes | None) -> str | None:
     return None
 
 
+def extract_version_from_eml(xml_bytes: bytes | None) -> str | None:
+    if not xml_bytes:
+        return None
+    try:
+        text = xml_bytes.decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+
+    m = re.search(r'packageId="[^"]*?[vV](\d+\.\d+)"', text)
+    if m:
+        return m.group(1)
+
+    m = re.search(r"[Vv]ersi[oó]n\s+(\d+\.\d+)", text)
+    if m:
+        return m.group(1)
+
+    return None
+
+
+def parse_ipt_rss_versions(xml_bytes: bytes | None) -> dict[str, str]:
+    result: dict[str, str] = {}
+    if not xml_bytes:
+        return result
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return result
+
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        alias = extract_alias_from_url(link)
+        m = re.search(r"[Vv]ersi[oó]n\s+(\d+\.\d+)\s*$", title)
+        if alias and m:
+            result[alias] = m.group(1)
+    return result
+
+
 def extract_organization(
     dataset: dict,
     org_lookup: dict[str, str] | None = None,
@@ -489,6 +746,8 @@ def build_row(
     search_item: dict | None = None,
     extra_endpoints: list[dict] | None = None,
     eml_bytes: bytes | None = None,
+    digital_csic: str | None = None,
+    csic_fecha: str | None = None,
 ) -> tuple:
     merged_eps = list(dataset.get("endpoints") or [])
     if search_item:
@@ -526,6 +785,7 @@ def build_row(
     pub_date = (
         dataset.get("pubDate")
         or (search_item.get("pubDate") if search_item else "")
+        or (search_item.get("publicationDate") if search_item else "")
         or ""
     )[:10]
     created_date = (
@@ -539,6 +799,9 @@ def build_row(
         or ""
     )[:10]
     ds_type = dataset.get("type") or (search_item.get("type") if search_item else None)
+    ds_subtype = dataset.get("subtype") or (
+        search_item.get("subtype") if search_item else None
+    )
     license_val = dataset.get("license") or (
         search_item.get("license") if search_item else None
     )
@@ -552,6 +815,7 @@ def build_row(
         created_date,
         modified_date,
         ds_type,
+        ds_subtype,
         org,
         license_val,
         alias,
@@ -560,12 +824,36 @@ def build_row(
         ep_info["eml_url"],
         ep_info["rtf_url"],
         records,
+        digital_csic or "",
+        csic_fecha or "",
         now_iso,
     )
 
 
+def _normalize_text(val: str | None) -> str:
+    if not val:
+        return ""
+    return " ".join(val.lower().strip().split())
+
+
+def match_in_digital_csic(
+    csic_index: dict[str, dict],
+    doi: str | None,
+    nombre: str | None,
+) -> dict | None:
+    c_doi = clean_doi(doi)
+    if c_doi and f"doi:{c_doi.lower()}" in csic_index:
+        return csic_index[f"doi:{c_doi.lower()}"]
+
+    norm_title = _normalize_text(nombre)
+    if norm_title and f"tit:{norm_title}" in csic_index:
+        return csic_index[f"tit:{norm_title}"]
+
+    return None
+
+
 # ------------------------------------------------------------------
-# Cliente del registro GBIF y resolucion por DOI
+# Cliente del registro GBIF, DIGITAL.CSIC y resolucion por DOI
 # ------------------------------------------------------------------
 
 class GBIFRegistryClient:
@@ -624,32 +912,57 @@ class GBIFRegistryClient:
     def list_installation_datasets(
         self, cancel_event: threading.Event | None = None
     ) -> tuple[list[dict], dict[str, str]]:
-        items: list[dict] = []
+        by_key: dict[str, dict] = {}
         org_titles: dict[str, str] = {}
+
+        # 1) /v1/dataset/search?installationKey=...
         offset = 0
         limit = 100
-
         while True:
             if cancel_event and cancel_event.is_set():
-                break
+                return list(by_key.values()), org_titles
             url = (
                 f"{REGISTRY_API}/dataset/search"
                 f"?installationKey={IPT_INSTALLATION_KEY}"
                 f"&limit={limit}&offset={offset}"
             )
             page = self.get_json(url)
-            for item in page.get("results", []):
-                if item.get("key"):
-                    items.append(item)
+            results = page.get("results", [])
+            for item in results:
+                k = (item.get("key") or "").strip()
+                if k:
+                    by_key[k] = item
                 org_key = (item.get("publishingOrganizationKey") or "").strip()
                 org_title = (item.get("publishingOrganizationTitle") or "").strip()
                 if org_key and org_title:
                     org_titles[org_key] = org_title
-            if page.get("endOfRecords", True) or not page.get("results"):
+            if page.get("endOfRecords", True) or not results:
                 break
             offset += limit
 
-        return items, org_titles
+        # 2) /v1/installation/{key}/dataset para incluir recursos no indexados en search
+        offset = 0
+        while True:
+            if cancel_event and cancel_event.is_set():
+                break
+            url = (
+                f"{REGISTRY_API}/installation/{IPT_INSTALLATION_KEY}/dataset"
+                f"?limit={limit}&offset={offset}"
+            )
+            try:
+                page = self.get_json(url)
+            except Exception:
+                break
+            results = page.get("results", [])
+            for item in results:
+                k = (item.get("key") or "").strip()
+                if k and k not in by_key:
+                    by_key[k] = item
+            if page.get("endOfRecords", True) or not results:
+                break
+            offset += limit
+
+        return list(by_key.values()), org_titles
 
     def get_dataset(self, key: str) -> dict:
         return self.get_json(f"{REGISTRY_API}/dataset/{key}")
@@ -784,6 +1097,203 @@ class GBIFRegistryClient:
     def download_bytes(self, url: str) -> tuple[bytes, str]:
         return self._request_bytes(url, timeout=60, allow_redirects=True)
 
+    def fetch_ipt_rss_versions(self) -> dict[str, str]:
+        try:
+            data, _ = self._request_bytes(f"{IPT_BASE_URL}/rss.do", timeout=60)
+            return parse_ipt_rss_versions(data)
+        except Exception:
+            return {}
+
+    def fetch_ipt_catalog(self) -> dict[str, dict]:
+        """
+        Descarga la tabla HTML de recursos del IPT
+        (ipt/resource?limit=1000) y devuelve un mapa
+        alias -> {nombre, organizacion, tipo, subtipo,
+        registros, fecha_publicacion, fecha_renovacion}.
+        Cubre TODOS los recursos del IPT, incluidos los
+        ~66 que el registro GBIF no indexa.
+        """
+        try:
+            data, _ = self._request_bytes(
+                f"{IPT_BASE_URL}/ipt/resource?limit=1000",
+                timeout=120,
+            )
+            html = data.decode("utf-8", errors="ignore")
+        except Exception:
+            return {}
+
+        def _cell_text(cell: str) -> str:
+            txt = re.sub(r"<[^>]+>", " ", cell)
+            txt = (
+                txt.replace("&nbsp;", " ")
+                .replace("&amp;", "&")
+                .replace("&aacute;", "á")
+                .replace("&eacute;", "é")
+                .replace("&iacute;", "í")
+                .replace("&oacute;", "ó")
+                .replace("&uacute;", "ú")
+                .replace("&ntilde;", "ñ")
+                .replace("&Ntilde;", "Ñ")
+            )
+            return re.sub(r"\s+", " ", txt).strip()
+
+        catalog: dict[str, dict] = {}
+
+        for row_html in re.findall(
+            r"<tr[^>]*>(.*?)</tr>", html, re.S | re.I
+        ):
+            if "resource?r=" not in row_html:
+                continue
+
+            cells = [
+                _cell_text(c)
+                for c in re.findall(
+                    r"<td[^>]*>(.*?)</td>",
+                    row_html,
+                    re.S | re.I,
+                )
+            ]
+
+            m = re.search(
+                r"resource\?r=([A-Za-z0-9._\-]+)",
+                row_html,
+            )
+            if not m:
+                continue
+
+            alias = m.group(1)
+
+            def _get(i: int) -> str:
+                return (
+                    cells[i]
+                    if len(cells) > i
+                    else ""
+                )
+
+            registros_txt = _get(5).replace(
+                ".", ""
+            ).replace(",", "")
+
+            try:
+                registros: int | None = (
+                    int(registros_txt)
+                    if registros_txt.isdigit()
+                    else None
+                )
+            except ValueError:
+                registros = None
+
+            catalog[alias] = {
+                "nombre": _get(1),
+                "organizacion": _get(2),
+                "tipo": _get(3),
+                "subtipo": _get(4),
+                "registros": registros,
+                "fecha_publicacion": _get(7)[:10],
+                "fecha_renovacion": _get(6)[:10],
+            }
+
+        return catalog
+
+    def fetch_digital_csic_catalog(
+        self,
+        oai_url: str = DIGITAL_CSIC_OAI_BASE,
+        set_spec: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, dict]:
+        index: dict[str, dict] = {}
+        resumption_token: str | None = None
+
+        while True:
+            if cancel_event and cancel_event.is_set():
+                break
+
+            if resumption_token:
+                url = (
+                    f"{oai_url}?verb=ListRecords"
+                    f"&resumptionToken={quote(resumption_token)}"
+                )
+            else:
+                url = f"{oai_url}?verb=ListRecords&metadataPrefix=oai_dc"
+                if set_spec:
+                    url += f"&set={quote(set_spec)}"
+
+            raw_bytes, _ = self.download_bytes(url)
+            root = ET.fromstring(raw_bytes)
+
+            err_el = root.find(".//{http://www.openarchives.org/OAI/2.0/}error")
+            if err_el is not None:
+                code = (err_el.attrib.get("code") or "").strip()
+                msg = (err_el.text or "").strip() or code
+                if code == "noRecordsMatch" and index:
+                    break
+                raise RuntimeError(f"OAI DIGITAL.CSIC ({code}): {msg}")
+
+            records = root.findall(".//{http://www.openarchives.org/OAI/2.0/}record")
+            for rec in records:
+                header = rec.find("{http://www.openarchives.org/OAI/2.0/}header")
+                if header is not None and header.attrib.get("status") == "deleted":
+                    continue
+
+                dc = rec.find(".//{http://purl.org/dc/elements/1.1/}dc")
+                if dc is None:
+                    continue
+
+                titles = [
+                    (el.text or "").strip()
+                    for el in dc.findall("{http://purl.org/dc/elements/1.1/}title")
+                    if (el.text or "").strip()
+                ]
+                dates = [
+                    (el.text or "").strip()[:10]
+                    for el in dc.findall("{http://purl.org/dc/elements/1.1/}date")
+                    if (el.text or "").strip()
+                ]
+                identifiers = [
+                    (el.text or "").strip()
+                    for el in dc.findall("{http://purl.org/dc/elements/1.1/}identifier")
+                    if (el.text or "").strip()
+                ]
+
+                found_doi: str | None = None
+                found_handle: str | None = None
+                for ident in identifiers:
+                    c_doi = clean_doi(ident)
+                    if c_doi and not found_doi:
+                        found_doi = c_doi.lower()
+                    if "10261/" in ident and not found_handle:
+                        found_handle = ident.strip()
+
+                valid_dates = sorted(
+                    d for d in dates if re.match(r"^\d{4}-\d{2}-\d{2}$", d)
+                )
+                item_info = {
+                    "handle": found_handle or "",
+                    "doi": found_doi or "",
+                    "titulo": titles[0] if titles else "",
+                    "fecha": valid_dates[-1] if valid_dates else "",
+                }
+
+                if found_doi:
+                    index[f"doi:{found_doi}"] = item_info
+                if found_handle:
+                    index[f"hdl:{found_handle.lower()}"] = item_info
+                for t in titles:
+                    norm_t = _normalize_text(t)
+                    if norm_t:
+                        index[f"tit:{norm_t}"] = item_info
+
+            token_el = root.find(
+                ".//{http://www.openarchives.org/OAI/2.0/}resumptionToken"
+            )
+            token_text = (token_el.text or "").strip() if token_el is not None else ""
+            if token_text:
+                resumption_token = token_text
+            else:
+                break
+
+        return index
+
 
 # ------------------------------------------------------------------
 # Base de datos
@@ -823,11 +1333,12 @@ class RegistroDatabase:
                     INSERT INTO datasets (
                         gbif_key, doi, nombre, version,
                         fecha_publicacion, fecha_primera_publicacion,
-                        fecha_renovacion, tipo, organizacion,
+                        fecha_renovacion, tipo, subtipo, organizacion,
                         licencia, alias, resource_url, archive_url,
-                        eml_url, rtf_url, registros, sincronizado
+                        eml_url, rtf_url, registros, digital_csic,
+                        csic_fecha, sincronizado
                     )
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(gbif_key) DO UPDATE SET
                         doi = excluded.doi,
                         nombre = excluded.nombre,
@@ -836,6 +1347,7 @@ class RegistroDatabase:
                         fecha_primera_publicacion = excluded.fecha_primera_publicacion,
                         fecha_renovacion = excluded.fecha_renovacion,
                         tipo = excluded.tipo,
+                        subtipo = excluded.subtipo,
                         organizacion = excluded.organizacion,
                         licencia = excluded.licencia,
                         alias = excluded.alias,
@@ -844,6 +1356,16 @@ class RegistroDatabase:
                         eml_url = excluded.eml_url,
                         rtf_url = excluded.rtf_url,
                         registros = excluded.registros,
+                        digital_csic = CASE
+                            WHEN COALESCE(excluded.digital_csic, '') <> ''
+                            THEN excluded.digital_csic
+                            ELSE datasets.digital_csic
+                        END,
+                        csic_fecha = CASE
+                            WHEN COALESCE(excluded.csic_fecha, '') <> ''
+                            THEN excluded.csic_fecha
+                            ELSE datasets.csic_fecha
+                        END,
                         sincronizado = excluded.sincronizado
                     """,
                     rows,
@@ -869,6 +1391,78 @@ class RegistroDatabase:
             except Exception:
                 conn.rollback()
                 raise
+            finally:
+                conn.close()
+
+    def update_digital_csic_statuses(self, updates: list[tuple[str, str, str]]):
+        """
+        Actualiza (gbif_key, digital_csic, csic_fecha) donde digital_csic es
+        'Si', 'No' o ''.
+        """
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN TRANSACTION")
+                conn.executemany(
+                    """
+                    UPDATE datasets
+                    SET digital_csic = ?, csic_fecha = ?
+                    WHERE gbif_key = ?
+                    """,
+                    [(flag, fecha, key) for key, flag, fecha in updates],
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def count_incomplete(self) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT gbif_key, doi, nombre, version,
+                           fecha_publicacion, fecha_primera_publicacion,
+                           fecha_renovacion, tipo, subtipo, organizacion,
+                           licencia, alias, resource_url, archive_url,
+                           eml_url, rtf_url, registros, digital_csic,
+                           csic_fecha, sincronizado
+                    FROM datasets
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
+
+        return sum(1 for r in rows if not row_is_complete(r))
+
+    def update_missing(self, row: tuple):
+        asignaciones = []
+        params: dict = {"gbif_key": row[ROW_IDX["gbif_key"]]}
+
+        for name, idx in ROW_IDX.items():
+            if name in ("gbif_key", "sincronizado", "digital_csic", "csic_fecha"):
+                continue
+            val = row[idx]
+            if _is_empty(val):
+                continue
+            asignaciones.append(
+                f"{name} = CASE WHEN COALESCE({name}, '') = '' "
+                f"THEN :{name} ELSE {name} END"
+            )
+            params[name] = str(val) if not isinstance(val, int) else val
+
+        if not asignaciones:
+            return
+
+        sql = f"UPDATE datasets SET {', '.join(asignaciones)} WHERE gbif_key = :gbif_key"
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(sql, params)
+                conn.commit()
             finally:
                 conn.close()
 
@@ -908,6 +1502,15 @@ class RegistroDatabase:
         params: dict = {**estado_params}
         where_clauses = ["1=1"]
 
+        estado_filtro = (filtros.get("estado") or "").strip()
+        if estado_filtro and estado_filtro != "(todos)":
+            if estado_filtro in ("NUEVO", "REVISADO") and not (pub_ini or pub_fin):
+                raise ValueError(
+                    "NUEVO y REVISADO requieren fecha inicial o final de publicacion."
+                )
+            where_clauses.append(f"({estado_expr}) = :estado_filtro")
+            params["estado_filtro"] = estado_filtro
+
         if pub_ini or pub_fin:
             params["pub_ini"] = pub_ini
             params["pub_fin"] = pub_fin
@@ -941,19 +1544,19 @@ class RegistroDatabase:
             )
 
         sort_col_key = res["sort_col"]
-        sort_dir = (
-            "ASC" if str(res["sort_dir"]).upper() == "ASC" else "DESC"
-        )
+        sort_dir = "ASC" if str(res["sort_dir"]).upper() == "ASC" else "DESC"
         order_expr = SORTABLE_COLUMNS.get(sort_col_key, "fecha_publicacion")
 
         sql = f"""
         SELECT
             {estado_expr} AS estado,
+            COALESCE(digital_csic, '') AS digital_csic,
             gbif_key,
             alias,
             nombre,
             version,
             tipo,
+            subtipo,
             organizacion,
             registros,
             fecha_primera_publicacion,
@@ -963,7 +1566,8 @@ class RegistroDatabase:
             resource_url,
             archive_url,
             eml_url,
-            rtf_url
+            rtf_url,
+            COALESCE(csic_fecha, '') AS csic_fecha
         FROM datasets
         WHERE {' AND '.join(where_clauses)}
         ORDER BY {order_expr} {sort_dir}, nombre COLLATE NOCASE ASC
@@ -1018,11 +1622,13 @@ class RegistroDelIPTApp:
     COLUMNS = (
         "seleccion",
         "estado",
+        "digital_csic",
         "gbif_key",
         "alias",
         "nombre",
         "version",
         "tipo",
+        "subtipo",
         "organizacion",
         "registros",
         "fecha_primera_publicacion",
@@ -1034,11 +1640,13 @@ class RegistroDelIPTApp:
     HEADERS = (
         "Seleccion",
         "Estado",
+        "Digital-CSIC",
         "Codigo dataset",
         "Nombre del recurso",
         "Dataset",
         "Version",
         "Tipo",
+        "Subtipo",
         "Organizacion",
         "Registros",
         "Primera publicacion",
@@ -1048,25 +1656,40 @@ class RegistroDelIPTApp:
     )
 
     WIDTHS = {
-        "seleccion": 88,
+        "seleccion": 84,
         "estado": 96,
-        "gbif_key": 215,
+        "digital_csic": 92,
+        "gbif_key": 210,
         "alias": 145,
-        "nombre": 335,
+        "nombre": 320,
         "version": 68,
         "tipo": 115,
-        "organizacion": 215,
-        "registros": 86,
-        "fecha_primera_publicacion": 125,
-        "fecha_publicacion": 125,
-        "fecha_renovacion": 112,
-        "doi": 150,
+        "subtipo": 125,
+        "organizacion": 210,
+        "registros": 84,
+        "fecha_primera_publicacion": 122,
+        "fecha_publicacion": 122,
+        "fecha_renovacion": 110,
+        "doi": 148,
     }
+
+    CSIC_CSV_HEADERS = [
+        "grupo",
+        "digital_csic",
+        "nombre_del_recurso",
+        "dataset",
+        "version",
+        "primera_publicacion",
+        "ultima_publicacion",
+        "fecha_actualizacion",
+        "doi",
+        "archivo_eml",
+    ]
 
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Registro del IPT de GBIF.es")
-        self.root.geometry("1760x820")
+        self.root.geometry("1840x820")
 
         self.db = RegistroDatabase()
         self.client = GBIFRegistryClient()
@@ -1075,6 +1698,7 @@ class RegistroDelIPTApp:
         self.sort_dir = "DESC"
         self._cancel_event = threading.Event()
         self._busy = False
+        self._incomplete_warned = False
 
         self.selected_keys: set[str] = set()
         self._rows_by_iid: dict[str, tuple] = {}
@@ -1117,6 +1741,34 @@ class RegistroDelIPTApp:
         )
         self.btn_cancel.pack(side=tk.LEFT, padx=(6, 0))
 
+        self.btn_complete = ttk.Button(
+            top,
+            text="Completar huecos",
+            command=self.start_complete,
+        )
+        self.btn_complete.pack(side=tk.LEFT, padx=(6, 0))
+
+        self.btn_csic_check = ttk.Button(
+            top,
+            text="Comprobar DIGITAL.CSIC",
+            command=self.start_check_digital_csic,
+        )
+        self.btn_csic_check.pack(side=tk.LEFT, padx=(6, 0))
+
+        self.btn_csic = ttk.Button(
+            top,
+            text="Datasets Nuevos y Actualizados",
+            command=self.start_csic_report,
+        )
+        self.btn_csic.pack(side=tk.LEFT, padx=(6, 0))
+
+        self.btn_csic_only = ttk.Button(
+            top,
+            text="Datasets CSIC",
+            command=lambda: self.start_csic_report(csic_only=True),
+        )
+        self.btn_csic_only.pack(side=tk.LEFT, padx=(6, 0))
+
         self.btn_csv = ttk.Button(
             top,
             text="Exportar CSV (seleccionados)",
@@ -1138,7 +1790,14 @@ class RegistroDelIPTApp:
         )
         self.btn_help.pack(side=tk.RIGHT)
 
-        self.progress = ttk.Progressbar(top, mode="determinate", length=220)
+        self.btn_viz = ttk.Button(
+            top,
+            text="Visualización",
+            command=self.show_visualization,
+        )
+        self.btn_viz.pack(side=tk.RIGHT, padx=(0, 6))
+
+        self.progress = ttk.Progressbar(top, mode="determinate", length=200)
         self.progress.pack(side=tk.RIGHT, padx=(0, 10))
 
         self.status_var = tk.StringVar(
@@ -1154,7 +1813,7 @@ class RegistroDelIPTApp:
 
         filtros = ttk.LabelFrame(
             self.root,
-            text="Filtros de fechas (AAAA, AAAA-MM o AAAA-MM-DD; vacio = extremo abierto)",
+            text="Filtros (fechas en AAAA, AAAA-MM o AAAA-MM-DD; vacio = extremo abierto)",
             padding=8,
         )
         filtros.pack(fill=tk.X, padx=8, pady=(0, 4))
@@ -1183,25 +1842,37 @@ class RegistroDelIPTApp:
         self.entry_act_fin = ttk.Entry(filtros, width=14)
         self.entry_act_fin.grid(row=0, column=7, padx=(4, 12), sticky=tk.W)
 
+        ttk.Label(filtros, text="Estado:").grid(row=0, column=8, sticky=tk.W)
+        self.combo_estado = ttk.Combobox(
+            filtros,
+            values=[
+                "(todos)",
+                "NUEVO",
+                "REVISADO",
+                "SIN CAMBIO",
+                "ACTUALIZADO",
+                "SIN VERSION",
+            ],
+            state="readonly",
+            width=12,
+        )
+        self.combo_estado.set("(todos)")
+        self.combo_estado.grid(row=0, column=9, padx=(4, 0), sticky=tk.W)
+        self.combo_estado.bind(
+            "<<ComboboxSelected>>", lambda _e: self.execute_filter()
+        )
+
         acciones = ttk.Frame(filtros)
-        acciones.grid(row=1, column=0, columnspan=8, sticky=tk.W, pady=(8, 0))
+        acciones.grid(row=1, column=0, columnspan=10, sticky=tk.W, pady=(8, 0))
 
+        ttk.Button(acciones, text="Filtrar", command=self.execute_filter).pack(
+            side=tk.LEFT
+        )
+        ttk.Button(acciones, text="Marcar visibles", command=self.select_visible).pack(
+            side=tk.LEFT, padx=(18, 0)
+        )
         ttk.Button(
-            acciones,
-            text="Filtrar",
-            command=self.execute_filter,
-        ).pack(side=tk.LEFT)
-
-        ttk.Button(
-            acciones,
-            text="Marcar visibles",
-            command=self.select_visible,
-        ).pack(side=tk.LEFT, padx=(18, 0))
-
-        ttk.Button(
-            acciones,
-            text="Desmarcar todos",
-            command=self.clear_selection,
+            acciones, text="Desmarcar todos", command=self.clear_selection
         ).pack(side=tk.LEFT, padx=(6, 16))
 
         self.lbl_resumen = ttk.Label(acciones, text="")
@@ -1244,7 +1915,7 @@ class RegistroDelIPTApp:
     def show_help(self):
         win = tk.Toplevel(self.root)
         win.title("Ayuda - Registro del IPT de GBIF.es")
-        win.geometry("700x480")
+        win.geometry("720x460")
         win.transient(self.root)
 
         frame = ttk.Frame(win, padding=12)
@@ -1262,22 +1933,223 @@ class RegistroDelIPTApp:
         ttk.Button(win, text="Cerrar", command=win.destroy).pack(pady=(0, 10))
 
     # ------------------------------------------------------------------
-    # Seleccion y doble clic por DOI (seguro ante GIL de Windows)
+    # Panel de visualización (gráficos de barras)
     # ------------------------------------------------------------------
 
+    def show_visualization(self):
+        """Abre un panel con gráficos de barras de los datasets visibles.
+
+        Incluye barras de desplazamiento horizontales y verticales para
+        recorrer el contenido completo del panel.
+        """
+        try:
+            rows = self.db.query(self.collect_filters())
+        except Exception:
+            rows = self.db.query({})
+
+        win = tk.Toplevel(self.root)
+        win.title("Visualización - Registro del IPT de GBIF.es")
+        win.geometry("1100x680")
+        win.transient(self.root)
+
+        frame = ttk.Frame(win, padding=8)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        canvas = tk.Canvas(frame, bg="#ffffff", highlightthickness=0)
+        vbar = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=canvas.yview)
+        hbar = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=canvas.xview)
+        canvas.configure(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
+
+        canvas.grid(row=0, column=0, sticky="nsew")
+        vbar.grid(row=0, column=1, sticky="ns")
+        hbar.grid(row=1, column=0, sticky="ew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+
+        # ------------------- datos -------------------
+        por_anio: dict[str, int] = {}
+        por_org: dict[str, int] = {}
+        por_tipo: dict[str, int] = {}
+        total_registros = 0
+        for row in rows:
+            fecha = row[10] or row[11] or ""
+            anio = fecha[:4] if len(fecha) >= 4 and fecha[:4].isdigit() else "Sin fecha"
+            por_anio[anio] = por_anio.get(anio, 0) + 1
+
+            org = (row[8] or "Sin organización").strip() or "Sin organización"
+            por_org[org] = por_org.get(org, 0) + 1
+
+            tipo = (row[6] or "").strip()
+            subtipo = (row[7] or "").strip()
+            etiqueta = " / ".join(p for p in (tipo, subtipo) if p) or "Sin tipo"
+            por_tipo[etiqueta] = por_tipo.get(etiqueta, 0) + 1
+
+            try:
+                total_registros += int(row[9] or 0)
+            except (TypeError, ValueError):
+                pass
+
+        def _label(text, limit=46):
+            text = text.strip()
+            return text if len(text) <= limit else text[: limit - 1] + "…"
+
+        # ------------------- gráfico vertical: datasets por año -------------------
+        anios = sorted(por_anio, key=lambda a: (a == "Sin fecha", a))
+        M_L, M_T = 70, 60
+        CH_W = 980
+        AREA_H = 340          # altura útil del área de barras
+        y_base = M_T + AREA_H  # eje X: exactamente la base de las barras
+        plot_w = CH_W - M_L - 20
+        max_anio = max(por_anio.values(), default=1)
+        n = max(len(anios), 1)
+        slot = max(plot_w / n, 14)
+        bw = max(min(slot * 0.6, 60), 6)
+
+        canvas.create_text(
+            M_L + plot_w / 2, M_T - 34,
+            text=f"Datasets por año de publicación ({len(rows)} datasets)",
+            font=("TkDefaultFont", 12, "bold"), fill="#222222",
+        )
+        # rejilla y marcas del eje Y
+        for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+            gy = y_base - frac * AREA_H
+            canvas.create_line(M_L, gy, M_L + plot_w, gy, fill="#dddddd")
+            val = round(max_anio * frac)
+            canvas.create_text(
+                M_L - 8, gy, text=str(val), anchor=tk.E,
+                font=("TkDefaultFont", 8), fill="#888888",
+            )
+        # ejes encuadrados con el área de las barras
+        canvas.create_line(M_L, M_T, M_L, y_base, fill="#444444", width=2)
+        canvas.create_line(M_L, y_base, M_L + plot_w, y_base, fill="#444444", width=2)
+
+        for i, anio in enumerate(anios):
+            cnt = por_anio[anio]
+            bh = (cnt / max_anio) * AREA_H
+            x = M_L + i * slot + (slot - bw) / 2
+            canvas.create_rectangle(
+                x, y_base - bh, x + bw, y_base,
+                fill="#4a90d9", outline="#2c5f8a",
+            )
+            canvas.create_text(
+                x + bw / 2, y_base - bh - 10,
+                text=str(cnt), font=("TkDefaultFont", 9), fill="#222222",
+            )
+            canvas.create_text(
+                x + bw / 2, y_base + 14,
+                text=anio, font=("TkDefaultFont", 9), fill="#444444",
+            )
+        y_after_1 = y_base + 44
+        canvas.create_text(
+            M_L + plot_w / 2, y_after_1,
+            text=f"Total de registros citados: {total_registros:,}".replace(",", "."),
+            font=("TkDefaultFont", 10, "italic"), fill="#666666",
+        )
+
+        # ------------------- gráfico horizontal: datasets por organización -------------------
+        orgs = sorted(por_org.items(), key=lambda kv: (-kv[1], kv[0]))
+        M_L2 = 400
+        org_w = CH_W - M_L2 - 60
+        max_org = max(por_org.values(), default=1)
+        H2_TITLE = y_after_1 + 50
+        canvas.create_text(
+            M_L2 + org_w / 2, H2_TITLE,
+            text=f"Datasets por organización ({len(orgs)})",
+            font=("TkDefaultFont", 12, "bold"), fill="#222222",
+        )
+        H2_TOP = H2_TITLE + 24
+        # eje vertical de la sección, alineado con las barras
+        canvas.create_line(M_L2, H2_TOP, M_L2, H2_TOP + len(orgs) * 26 + 10,
+                           fill="#444444", width=2)
+        for i, (org, cnt) in enumerate(orgs):
+            y = H2_TOP + 5 + i * 26
+            canvas.create_text(
+                M_L2 - 10, y + 10, text=_label(org), anchor=tk.E,
+                font=("TkDefaultFont", 9), fill="#444444",
+            )
+            w = max((cnt / max_org) * org_w, 2)
+            canvas.create_rectangle(
+                M_L2, y, M_L2 + w, y + 18,
+                fill="#5cb85c", outline="#3d8b3d",
+            )
+            canvas.create_text(
+                M_L2 + w + 8, y + 10, text=str(cnt), anchor=tk.W,
+                font=("TkDefaultFont", 9), fill="#222222",
+            )
+        y_after_2 = H2_TOP + len(orgs) * 26 + 10
+
+        # ------------------- gráfico horizontal: datasets por tipo -------------------
+        tipos = sorted(por_tipo.items(), key=lambda kv: (-kv[1], kv[0]))
+        max_tipo = max(por_tipo.values(), default=1)
+        H3_TITLE = y_after_2 + 50
+        canvas.create_text(
+            M_L2 + org_w / 2, H3_TITLE,
+            text=f"Datasets por tipo / subtipo ({len(tipos)})",
+            font=("TkDefaultFont", 12, "bold"), fill="#222222",
+        )
+        H3_TOP = H3_TITLE + 24
+        canvas.create_line(M_L2, H3_TOP, M_L2, H3_TOP + len(tipos) * 26 + 10,
+                           fill="#444444", width=2)
+        for i, (tip, cnt) in enumerate(tipos):
+            y = H3_TOP + 5 + i * 26
+            canvas.create_text(
+                M_L2 - 10, y + 10, text=_label(tip), anchor=tk.E,
+                font=("TkDefaultFont", 9), fill="#444444",
+            )
+            w = max((cnt / max_tipo) * org_w, 2)
+            canvas.create_rectangle(
+                M_L2, y, M_L2 + w, y + 18,
+                fill="#f0ad4e", outline="#b97a1d",
+            )
+            canvas.create_text(
+                M_L2 + w + 8, y + 10, text=str(cnt), anchor=tk.W,
+                font=("TkDefaultFont", 9), fill="#222222",
+            )
+
+        total_h = H3_TOP + len(tipos) * 26 + 60
+        canvas.configure(scrollregion=(0, 0, CH_W + 30, total_h))
+
+    # ------------------------------------------------------------------
+    # Visualizacion de filas (14 columnas visibles tras Seleccion)
+    # ------------------------------------------------------------------
+    # query() devuelve:
+    # 0: estado, 1: digital_csic, 2: gbif_key, 3: alias, 4: nombre,
+    # 5: version, 6: tipo, 7: subtipo, 8: organizacion, 9: registros,
+    # 10: fecha_primera_publicacion, 11: fecha_publicacion,
+    # 12: fecha_renovacion, 13: doi, 14: resource_url, 15: archive_url,
+    # 16: eml_url, 17: rtf_url, 18: csic_fecha
+
+    @staticmethod
+    def _row_to_visible_values(row: tuple, mark: str) -> list:
+        vals = [
+            mark,
+            row[0] or "",   # estado
+            row[1] or "",   # digital_csic
+            row[2] or "",   # gbif_key
+            row[3] or "",   # alias (Nombre del recurso)
+            row[4] or "",   # nombre (Dataset)
+            row[5] or "",   # version
+            row[6] or "",   # tipo
+            row[7] or "",   # subtipo
+            row[8] or "",   # organizacion
+            "" if row[9] is None else row[9],  # registros
+            row[10] or "",  # fecha_primera_publicacion
+            row[11] or "",  # fecha_publicacion
+            row[12] or "",  # fecha_renovacion
+            row[13] or "",  # doi
+        ]
+        return vals
+
     def _row_key(self, row: tuple) -> str:
-        return str(row[1] or row[2] or row[11] or row[3] or "")
+        return str(row[2] or row[3] or row[13] or row[4] or "")
 
     def _update_row_radio(self, iid: str, row: tuple):
         key = self._row_key(row)
         is_sel = key in self.selected_keys
         mark = RADIO_ON if is_sel else RADIO_OFF
-        display = [mark] + list(row[:12])
-        if display[8] is None:
-            display[8] = ""
         self.tree.item(
             iid,
-            values=display,
+            values=self._row_to_visible_values(row, mark),
             tags=("sel_on",) if is_sel else ("sel_off",),
         )
 
@@ -1347,9 +2219,9 @@ class RegistroDelIPTApp:
         if not iid or iid not in self._rows_by_iid:
             return
         row = self._rows_by_iid[iid]
-        gbif_key = (row[1] or "").strip()
-        nombre = row[3] or "Dataset"
-        doi = (row[11] or "").strip()
+        gbif_key = (row[2] or "").strip()
+        nombre = row[4] or "Dataset"
+        doi = (row[13] or "").strip()
 
         doi_url = build_doi_url(doi)
         if not doi_url:
@@ -1385,9 +2257,15 @@ class RegistroDelIPTApp:
     def _set_busy(self, busy: bool):
         self._busy = busy
         state = tk.DISABLED if busy else tk.NORMAL
-        self.btn_download.config(state=state)
-        self.btn_csv.config(state=state)
-        self.btn_zip.config(state=state)
+        for btn in (
+            self.btn_download,
+            self.btn_csv,
+            self.btn_zip,
+            self.btn_complete,
+            self.btn_csic_check,
+            self.btn_csic,
+        ):
+            btn.config(state=state)
         self.btn_cancel.config(state=tk.NORMAL if busy else tk.DISABLED)
 
     def cancel_task(self):
@@ -1397,6 +2275,7 @@ class RegistroDelIPTApp:
 
     def collect_filters(self) -> dict:
         return {
+            "estado": self.combo_estado.get() or "(todos)",
             "pub_ini": self.entry_pub_ini.get().strip() or None,
             "pub_fin": self.entry_pub_fin.get().strip() or None,
             "act_ini": self.entry_act_ini.get().strip() or None,
@@ -1415,17 +2294,28 @@ class RegistroDelIPTApp:
             self.sort_dir = (
                 "ASC"
                 if col
-                in ("gbif_key", "alias", "nombre", "tipo", "organizacion", "estado", "doi")
+                in (
+                    "gbif_key",
+                    "alias",
+                    "nombre",
+                    "tipo",
+                    "subtipo",
+                    "organizacion",
+                    "estado",
+                    "digital_csic",
+                    "doi",
+                )
                 else "DESC"
             )
         self._load_rows(clear_selection=False, show_error=True)
 
     def execute_filter(self):
         filtros = self.collect_filters()
-        all_empty = not any(
-            filtros[k] for k in ("pub_ini", "pub_fin", "act_ini", "act_fin")
+        all_empty = (
+            not any(filtros[k] for k in ("pub_ini", "pub_fin", "act_ini", "act_fin"))
+            and filtros.get("estado") in (None, "", "(todos)")
         )
-        if all_empty:
+        if not any(filtros[k] for k in ("pub_ini", "pub_fin", "act_ini", "act_fin")):
             self.entry_pub_ini.delete(0, tk.END)
             self.entry_pub_fin.delete(0, tk.END)
             self.entry_act_ini.delete(0, tk.END)
@@ -1473,7 +2363,7 @@ class RegistroDelIPTApp:
             rows = self.db.query(filtros)
         except Exception as exc:
             if show_error:
-                messagebox.showerror("Filtro de fecha no valido", str(exc))
+                messagebox.showerror("Filtro no valido", str(exc))
             self.lbl_resumen.config(text=f"Aviso: {exc}")
             return
 
@@ -1483,13 +2373,31 @@ class RegistroDelIPTApp:
         for idx, row in enumerate(rows):
             iid = f"row_{idx}"
             self._rows_by_iid[iid] = row
-            display = [RADIO_OFF] + list(row[:12])
-            if display[8] is None:
-                display[8] = ""
-            self.tree.insert("", tk.END, iid=iid, values=display)
+            self.tree.insert(
+                "", tk.END, iid=iid, values=self._row_to_visible_values(row, RADIO_OFF)
+            )
             self._update_row_radio(iid, row)
 
         self._refresh_summary_only()
+        self._warn_incomplete()
+
+    def _warn_incomplete(self):
+        if self._incomplete_warned:
+            return
+        try:
+            huecos = self.db.count_incomplete()
+        except Exception:
+            return
+        if huecos <= 0:
+            return
+        self._incomplete_warned = True
+        messagebox.showwarning(
+            "Registros incompletos",
+            (
+                f"Hay {huecos} registros con columnas vacias.\n\n"
+                f"Pulse 'Completar huecos' para reintentarlos."
+            ),
+        )
 
     def _get_selected_rows(self) -> list[tuple]:
         if not self.selected_keys:
@@ -1512,7 +2420,7 @@ class RegistroDelIPTApp:
         return [r for r in all_rows if self._row_key(r) in self.selected_keys]
 
     # ------------------------------------------------------------------
-    # Sincronizacion usando multiples endpoints del Registro GBIF
+    # Sincronizacion y completado de huecos
     # ------------------------------------------------------------------
 
     def start_download(self):
@@ -1521,7 +2429,7 @@ class RegistroDelIPTApp:
         self._cancel_event.clear()
         self._set_busy(True)
         self.progress["value"] = 0
-        self.status_var.set("Consultando /v1/dataset/search...")
+        self.status_var.set("Consultando recursos de la instalacion en GBIF...")
         threading.Thread(target=self.download_worker, daemon=True).start()
 
     def download_worker(self):
@@ -1558,22 +2466,32 @@ class RegistroDelIPTApp:
 
             def _fetch_one(s_item: dict) -> tuple:
                 key = s_item["key"]
-                ds = self.client.get_dataset(key)
-                eps = self.client.get_dataset_endpoints(key)
-                org = extract_organization(ds, org_lookup, s_item)
-                merged_eps = list(ds.get("endpoints") or []) + eps
-                has_alias = bool(parse_endpoints(merged_eps).get("alias"))
-                eml_bytes: bytes | None = None
-                if not org or not has_alias:
-                    eml_bytes = self.client.get_dataset_document_bytes(key)
-                return build_row(
-                    ds,
-                    now_iso,
-                    org_lookup=org_lookup,
-                    search_item=s_item,
-                    extra_endpoints=eps,
-                    eml_bytes=eml_bytes,
+                fallback = build_row(
+                    {}, now_iso, org_lookup=org_lookup, search_item=s_item
                 )
+                for attempt in range(3):
+                    try:
+                        ds = self.client.get_dataset(key)
+                        eps = self.client.get_dataset_endpoints(key)
+                        org = extract_organization(ds, org_lookup, s_item)
+                        merged_eps = list(ds.get("endpoints") or []) + eps
+                        has_alias = bool(parse_endpoints(merged_eps).get("alias"))
+                        eml_bytes: bytes | None = None
+                        if not org or not has_alias:
+                            eml_bytes = self.client.get_dataset_document_bytes(key)
+                        return build_row(
+                            ds,
+                            now_iso,
+                            org_lookup=org_lookup,
+                            search_item=s_item,
+                            extra_endpoints=eps,
+                            eml_bytes=eml_bytes,
+                        )
+                    except Exception:
+                        if self._cancel_event.is_set():
+                            return fallback
+                        time.sleep(0.8 * (attempt + 1))
+                return fallback
 
             with ThreadPoolExecutor(max_workers=8) as pool:
                 futures = [pool.submit(_fetch_one, it) for it in search_items]
@@ -1596,6 +2514,95 @@ class RegistroDelIPTApp:
                             ),
                         )
 
+            rss_versions = self.client.fetch_ipt_rss_versions()
+            for idx, r in enumerate(rows):
+                if _is_empty(r[ROW_IDX["version"]]):
+                    alias_eff = r[ROW_IDX["alias"]] or ""
+                    ver = rss_versions.get(alias_eff)
+                    if ver:
+                        rl = list(r)
+                        rl[ROW_IDX["version"]] = ver
+                        rows[idx] = tuple(rl)
+
+            # Intento automatico de cruzar con DIGITAL.CSIC (si falla, queda "" sin error fatal)
+            try:
+                csic_index = self.client.fetch_digital_csic_catalog(
+                    cancel_event=self._cancel_event
+                )
+                for idx, r in enumerate(rows):
+                    hit = match_in_digital_csic(
+                        csic_index, r[ROW_IDX["doi"]], r[ROW_IDX["nombre"]]
+                    )
+                    rl = list(r)
+                    if hit:
+                        rl[ROW_IDX["digital_csic"]] = "Si"
+                        rl[ROW_IDX["csic_fecha"]] = hit.get("fecha") or ""
+                    else:
+                        rl[ROW_IDX["digital_csic"]] = "No"
+                        rl[ROW_IDX["csic_fecha"]] = ""
+                    rows[idx] = tuple(rl)
+            except Exception:
+                pass
+
+            # Catalogo HTML del IPT: rellena SUBTIPO (que el
+            # registro GBIF no publica) y anyade los recursos
+            # del IPT no indexados en GBIF (~66, normalmente
+            # metadata-only), con clave 'ipt:<alias>'.
+
+            ipt_catalog = self.client.fetch_ipt_catalog()
+
+            if ipt_catalog:
+                presentes = {
+                    r[ROW_IDX["alias"]]
+                    for r in rows
+                    if r[ROW_IDX["alias"]]
+                }
+
+                for idx, r in enumerate(rows):
+                    alias_eff = r[ROW_IDX["alias"]] or ""
+                    info = ipt_catalog.get(alias_eff)
+                    if not info:
+                        continue
+                    rl = list(r)
+                    for campo, pos in (
+                        ("subtipo", "subtipo"),
+                        ("tipo", "tipo"),
+                        ("organizacion", "organizacion"),
+                        ("registros", "registros"),
+                    ):
+                        if _is_empty(rl[ROW_IDX[pos]]) and info.get(campo) is not None:
+                            rl[ROW_IDX[pos]] = info[campo]
+                    rows[idx] = tuple(rl)
+
+                now2 = datetime.now().isoformat(timespec="seconds")
+
+                for alias, info in ipt_catalog.items():
+                    if alias in presentes:
+                        continue
+
+                    rows.append((
+                        f"ipt:{alias}",
+                        None,
+                        info.get("nombre") or alias,
+                        None,
+                        info.get("fecha_publicacion") or "",
+                        "",
+                        info.get("fecha_renovacion") or "",
+                        info.get("tipo") or None,
+                        info.get("subtipo") or None,
+                        info.get("organizacion") or None,
+                        None,
+                        alias,
+                        f"{IPT_BASE_URL}/resource?r={alias}",
+                        f"{IPT_BASE_URL}/archive.do?r={alias}",
+                        f"{IPT_BASE_URL}/eml.do?r={alias}",
+                        f"{IPT_BASE_URL}/rtf.do?r={alias}",
+                        info.get("registros"),
+                        "",
+                        "",
+                        now2,
+                    ))
+
             self.db.sync_all(rows)
             self.root.after(0, self.download_done, len(rows))
         except Exception as exc:
@@ -1614,8 +2621,470 @@ class RegistroDelIPTApp:
         self.status_var.set("Error en la descarga.")
         messagebox.showerror("Error", f"No se pudo descargar el catalogo:\n{msg}")
 
+    def start_complete(self):
+        if self._busy:
+            return
+        self._cancel_event.clear()
+        self._set_busy(True)
+        self.progress["value"] = 0
+        self.status_var.set("Buscando registros con huecos en la base...")
+        threading.Thread(target=self.complete_worker, daemon=True).start()
+
+    def complete_worker(self):
+        try:
+            rows = self.db.query({})
+            pendientes = [
+                row_from_query(r) for r in rows if not row_is_complete(row_from_query(r))
+            ]
+            if not pendientes:
+                self.root.after(
+                    0, self._task_cancelled, "Todos los registros estan completos."
+                )
+                return
+
+            total = len(pendientes)
+            rss_versions = self.client.fetch_ipt_rss_versions()
+            self.root.after(
+                0, lambda t=total: self.progress.config(maximum=max(t, 1), value=0)
+            )
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            done = 0
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futures = {
+                    pool.submit(self._refill_existing, r, now_iso, rss_versions): r
+                    for r in pendientes
+                }
+                for fut in as_completed(futures):
+                    if self._cancel_event.is_set():
+                        for f in futures:
+                            f.cancel()
+                        self.root.after(
+                            0, self._task_cancelled, "Completado cancelado."
+                        )
+                        return
+                    updated = fut.result()
+                    if updated is not None:
+                        self.db.update_missing(updated)
+                    done += 1
+                    if done % 5 == 0 or done == total:
+                        self.root.after(
+                            0,
+                            lambda n=done, t=total: (
+                                self.progress.config(value=n),
+                                self.status_var.set(f"Completando huecos {n}/{t}..."),
+                            ),
+                        )
+
+            self.root.after(0, self.complete_done, total)
+        except Exception as exc:
+            self.root.after(0, self.download_error, str(exc))
+
+    def _refill_existing(
+        self,
+        row: tuple,
+        now_iso: str,
+        rss_versions: dict[str, str] | None = None,
+    ) -> tuple | None:
+        key = row[ROW_IDX["gbif_key"]]
+        rss_versions = rss_versions or {}
+        try:
+            ds = self.client.get_dataset(key)
+            eps = self.client.get_dataset_endpoints(key)
+            merged_eps = list(ds.get("endpoints") or []) + eps
+            org = extract_organization(ds)
+            ep_info = parse_endpoints(merged_eps)
+            alias = ep_info.get("alias") or row[ROW_IDX["alias"]]
+            eml_bytes: bytes | None = None
+            if not org or not ep_info.get("alias"):
+                eml_bytes = self.client.get_dataset_document_bytes(key)
+            fresh = build_row(ds, now_iso, extra_endpoints=eps, eml_bytes=eml_bytes)
+            merged = merge_rows(row, fresh)
+
+            if _is_empty(merged[ROW_IDX["version"]]):
+                alias_eff = merged[ROW_IDX["alias"]] or alias
+                version = rss_versions.get(alias_eff or "")
+                if not version and eml_bytes:
+                    version = extract_version_from_eml(eml_bytes)
+                if not version and alias_eff:
+                    try:
+                        data, _ = self.client.download_bytes(
+                            f"{IPT_BASE_URL}/eml.do?r={alias_eff}"
+                        )
+                        version = extract_version_from_eml(data)
+                    except Exception:
+                        version = None
+                if version:
+                    rl = list(merged)
+                    rl[ROW_IDX["version"]] = version
+                    merged = tuple(rl)
+
+            return merged if merged != row else None
+        except Exception:
+            return None
+
+    def complete_done(self, total: int):
+        self._set_busy(False)
+        self.progress["value"] = 0
+        self._incomplete_warned = False
+        self._load_rows(clear_selection=False, show_error=True)
+        self.status_var.set(
+            f"Completado de huecos finalizado: {total} registros revisados."
+        )
+        messagebox.showinfo(
+            "Completar huecos",
+            f"{total} registros con huecos revisados y actualizados.",
+        )
+
     # ------------------------------------------------------------------
-    # ZIP y CSV (vinculados al dataset y solo seleccionados)
+    # Comprobacion DIGITAL.CSIC e Informe CSIC
+    # ------------------------------------------------------------------
+
+    def start_check_digital_csic(self):
+        if self._busy:
+            return
+        self._cancel_event.clear()
+        self._set_busy(True)
+        self.progress["value"] = 0
+        self.status_var.set("Consultando DIGITAL.CSIC...")
+        threading.Thread(target=self.check_digital_csic_worker, daemon=True).start()
+
+    def check_digital_csic_worker(self):
+        try:
+            rows = self.db.query({})
+            if not rows:
+                self.root.after(
+                    0, self._task_cancelled, "No hay datasets en la base local."
+                )
+                return
+
+            csic_index = self.client.fetch_digital_csic_catalog(
+                cancel_event=self._cancel_event
+            )
+            if self._cancel_event.is_set():
+                self.root.after(0, self._task_cancelled, "Consulta cancelada.")
+                return
+
+            updates: list[tuple[str, str, str]] = []
+            si_count = 0
+            no_count = 0
+
+            for r in rows:
+                gbif_key = r[2]
+                nombre = r[4]
+                doi = r[13]
+                hit = match_in_digital_csic(csic_index, doi, nombre)
+                if hit:
+                    updates.append((gbif_key, "Si", hit.get("fecha") or ""))
+                    si_count += 1
+                else:
+                    updates.append((gbif_key, "No", ""))
+                    no_count += 1
+
+            self.db.update_digital_csic_statuses(updates)
+            self.root.after(
+                0, self.check_digital_csic_done, si_count, no_count
+            )
+        except Exception as exc:
+            # Si hay problema de comunicacion, dejamos vacio ("") y avisamos
+            try:
+                rows = self.db.query({})
+                blank_updates = [(r[2], "", "") for r in rows if r[2]]
+                if blank_updates:
+                    self.db.update_digital_csic_statuses(blank_updates)
+            except Exception:
+                pass
+            self.root.after(0, self.check_digital_csic_comm_error, str(exc))
+
+    def check_digital_csic_done(self, si_count: int, no_count: int):
+        self._set_busy(False)
+        self.progress["value"] = 0
+        self._load_rows(clear_selection=False, show_error=True)
+        self.status_var.set(
+            f"DIGITAL.CSIC actualizado: {si_count} Si, {no_count} No."
+        )
+        messagebox.showinfo(
+            "DIGITAL.CSIC",
+            f"Comprobacion completada:\n- En DIGITAL.CSIC (Si): {si_count}\n- No en DIGITAL.CSIC (No): {no_count}",
+        )
+
+    def check_digital_csic_comm_error(self, err_msg: str):
+        self._set_busy(False)
+        self.progress["value"] = 0
+        self._load_rows(clear_selection=False, show_error=False)
+        self.status_var.set(
+            "Problema de comunicacion con DIGITAL.CSIC: columna Digital-CSIC vacia."
+        )
+        messagebox.showwarning(
+            "Problema de comunicacion con DIGITAL.CSIC",
+            (
+                "No se pudo completar la consulta con DIGITAL.CSIC.\n"
+                "La columna 'Digital-CSIC' se ha dejado vacia para indicar "
+                "que no pudo verificarse.\n\n"
+                f"Detalle: {err_msg}"
+            ),
+        )
+
+    def start_csic_report(self, csic_only: bool = False):
+        if self._busy:
+            return
+
+        fecha = self._ask_csic_date()
+        if not fecha:
+            return
+
+        prefijo = "csic" if csic_only else "informe_csic"
+
+        target = filedialog.asksaveasfilename(
+            defaultextension=".zip",
+            filetypes=[("ZIP", "*.zip")],
+            initialfile=f"{prefijo}_{fecha}.zip",
+        )
+        if not target:
+            return
+
+        self._cancel_event.clear()
+        self._set_busy(True)
+        self.progress["value"] = 0
+        self.status_var.set(f"Generando informe CSIC (referencia {fecha})...")
+        threading.Thread(
+            target=self.csic_worker,
+            args=(target, fecha, csic_only),
+            daemon=True,
+        ).start()
+
+    def _ask_csic_date(self) -> str | None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Informe CSIC - Fecha de referencia / respaldo")
+        dialog.geometry("480x200")
+        dialog.transient(self.root)
+        dialog.grab_set()
+
+        ttk.Label(
+            dialog,
+            text=(
+                "Si la columna Digital-CSIC esta verificada ('Si'/'No'), se usa\n"
+                "la presencia y fecha en DIGITAL.CSIC. Si esta vacia (fallo de\n"
+                "comunicacion), se usa como respaldo la fecha indicada:"
+            ),
+            justify=tk.LEFT,
+            padding=(14, 10),
+        ).pack(anchor=tk.W)
+
+        ttk.Label(dialog, text="Fecha de respaldo (AAAA-MM-DD):").pack(
+            anchor=tk.W, padx=14
+        )
+        entry = ttk.Entry(dialog, width=14)
+        entry.insert(0, "2023-04-26")
+        entry.pack(anchor=tk.W, padx=14, pady=(4, 10))
+
+        result: list[str | None] = [None]
+
+        def _ok():
+            result[0] = entry.get().strip()
+            dialog.destroy()
+
+        btns = ttk.Frame(dialog)
+        btns.pack(fill=tk.X, side=tk.BOTTOM, pady=8)
+        ttk.Button(btns, text="Cancelar", command=dialog.destroy).pack(
+            side=tk.RIGHT, padx=(0, 10)
+        )
+        ttk.Button(btns, text="Continuar", command=_ok).pack(side=tk.RIGHT)
+
+        entry.bind("<Return>", lambda _e: _ok())
+        entry.focus_set()
+        self.root.wait_window(dialog)
+
+        if not result[0]:
+            return None
+        try:
+            return parse_reference_date(result[0])
+        except ValueError as exc:
+            messagebox.showerror("Fecha no valida", str(exc))
+            return None
+
+    def csic_worker(
+        self, target: str, fecha_ref: str,
+        csic_only: bool = False,
+    ):
+        target_path = Path(target)
+        tmp_path = target_path.with_suffix(target_path.suffix + ".part")
+        try:
+            rows = self.db.query({})
+
+            if csic_only:
+                rows = [
+                    r for r in rows
+                    if is_csic_organization(r[8] or "")
+                ]
+
+            nuevas: list[tuple] = []
+            actualizaciones: list[tuple] = []
+
+            for r in rows:
+                flag = (r[1] or "").strip()
+                csic_fecha = (r[18] or "").strip()
+                fp_val = (r[10] or "").strip()
+                pub_val = (r[11] or "").strip()
+                act_val = (r[12] or "").strip()
+                fecha_ipt = act_val or pub_val
+
+                if flag == "No":
+                    nuevas.append(r)
+                elif flag == "Si":
+                    if not csic_fecha or (fecha_ipt and fecha_ipt > csic_fecha):
+                        actualizaciones.append(r)
+                else:
+                    # Respaldo cuando Digital-CSIC esta vacio (p. ej. fallo de red)
+                    if fp_val and fp_val >= fecha_ref:
+                        nuevas.append(r)
+                    elif (
+                        fp_val
+                        and fp_val < fecha_ref
+                        and pub_val
+                        and pub_val > fecha_ref
+                    ):
+                        actualizaciones.append(r)
+
+            grupos = [
+                ("nuevas_incorporaciones", nuevas),
+                ("actualizaciones", actualizaciones),
+            ]
+            total_emls = len(nuevas) + len(actualizaciones)
+
+            self.root.after(
+                0, lambda t=max(total_emls, 1): self.progress.config(maximum=t, value=0)
+            )
+
+            errores = 0
+            done = 0
+            resumen: list[tuple] = []
+
+            with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for carpeta, group_rows in grupos:
+                    entradas: dict[str, tuple] = {}
+                    usados: set[str] = set()
+
+                    with ThreadPoolExecutor(max_workers=6) as pool:
+                        futures = {
+                            pool.submit(self._fetch_format_for_row, r, "eml"): r
+                            for r in group_rows
+                        }
+                        for fut in as_completed(futures):
+                            if self._cancel_event.is_set():
+                                for f in futures:
+                                    f.cancel()
+                                tmp_path.unlink(missing_ok=True)
+                                self.root.after(
+                                    0, self._task_cancelled, "Informe CSIC cancelado."
+                                )
+                                return
+
+                            r = futures[fut]
+                            filename, _alias, data, ok = fut.result()
+
+                            if ok and data:
+                                name = filename
+                                if name in usados:
+                                    stem, ext = name.rsplit(".", 1)
+                                    name = (
+                                        f"{stem}_"
+                                        f"{_sanitize_filename_part((r[2] or '')[:8])}"
+                                        f".{ext}"
+                                    )
+                                usados.add(name)
+                                entradas[name] = (r, data)
+                            else:
+                                errores += 1
+
+                            done += 1
+                            if done % 5 == 0 or done == total_emls:
+                                self.root.after(
+                                    0,
+                                    lambda n=done, t=max(total_emls, 1): (
+                                        self.progress.config(value=n),
+                                        self.status_var.set(
+                                            f"EML del informe {n}/{t}..."
+                                        ),
+                                    ),
+                                )
+
+                    buffer = io.StringIO()
+                    writer = csv.writer(buffer, delimiter=";")
+                    writer.writerow(self.CSIC_CSV_HEADERS)
+
+                    for name, (r, _data) in sorted(entradas.items()):
+                        writer.writerow(
+                            [
+                                carpeta,
+                                r[1] or "",
+                                r[3] or "",
+                                r[4] or "",
+                                r[5] or "",
+                                r[10] or "",
+                                r[11] or "",
+                                r[12] or "",
+                                r[13] or "",
+                                name,
+                            ]
+                        )
+
+                    zf.writestr(
+                        f"{carpeta}/informe_{carpeta}.csv",
+                        buffer.getvalue().encode("utf-8-sig"),
+                    )
+
+                    for name, (_r, data) in entradas.items():
+                        zf.writestr(f"{carpeta}/{name}", data)
+
+                    resumen.append((carpeta, len(group_rows), len(entradas)))
+
+            tmp_path.replace(target_path)
+            self.root.after(
+                0, self.csic_done, fecha_ref, resumen, errores, str(target_path), csic_only
+            )
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            self.root.after(0, self.zip_error, str(exc))
+
+    def csic_done(
+        self,
+        fecha: str,
+        resumen: list[tuple],
+        errores: int,
+        target: str,
+        csic_only: bool = False,
+    ):
+        self._set_busy(False)
+        self.progress["value"] = 0
+        titulo = (
+            "Datasets CSIC generado"
+            if csic_only
+            else "Datasets Nuevos y Actualizados generado"
+        )
+        self.status_var.set(f"{titulo}: {target}")
+
+        ambito = (
+            "solo institutos CSIC"
+            if csic_only
+            else "todos los recursos del IPT"
+        )
+        lineas = [
+            f"Informe ({ambito}, fecha respaldo/ref. {fecha})",
+            "",
+        ]
+        for carpeta, total_grupo, guardados in resumen:
+            lineas.append(f"- {carpeta}: {guardados} EML de {total_grupo} datasets")
+        if errores:
+            lineas.append(f"\n{errores} EML no pudieron descargarse.")
+
+        messagebox.showinfo(
+            "Informe CSIC generado",
+            "\n".join(lineas) + f"\n\nGuardado en:\n{target}",
+        )
+
+    # ------------------------------------------------------------------
+    # ZIP y CSV
     # ------------------------------------------------------------------
 
     def _ask_zip_format(self) -> str | None:
@@ -1636,10 +3105,7 @@ class RegistroDelIPTApp:
 
         for key, cfg in ZIP_FORMATS.items():
             ttk.Radiobutton(
-                dialog,
-                text=cfg["label"],
-                variable=choice,
-                value=key,
+                dialog, text=cfg["label"], variable=choice, value=key
             ).pack(anchor=tk.W, padx=24, pady=4)
 
         btns = ttk.Frame(dialog, padding=12)
@@ -1709,13 +3175,13 @@ class RegistroDelIPTApp:
     def _build_candidate_urls_for_dataset(
         self, row: tuple, fmt_key: str
     ) -> tuple[str, list[str], str | None]:
-        gbif_key = (row[1] or "").strip()
-        alias = (row[2] or "").strip()
-        version = (row[4] or "").strip()
-        doi = (row[11] or "").strip()
-        archive_url = (row[13] or "").strip()
-        eml_url = (row[14] or "").strip()
-        rtf_url = (row[15] or "").strip()
+        gbif_key = (row[2] or "").strip()
+        alias = (row[3] or "").strip()
+        version = (row[5] or "").strip()
+        doi = (row[13] or "").strip()
+        archive_url = (row[15] or "").strip()
+        eml_url = (row[16] or "").strip()
+        rtf_url = (row[17] or "").strip()
 
         ds_eps: dict[str, str | None] = {}
         if gbif_key:
@@ -1861,11 +3327,13 @@ class RegistroDelIPTApp:
             writer.writerow(
                 [
                     "estado",
+                    "digital_csic",
                     "codigo_dataset",
                     "nombre_del_recurso",
                     "dataset",
                     "version",
                     "tipo",
+                    "subtipo",
                     "organizacion",
                     "registros",
                     "primera_publicacion",
@@ -1880,11 +3348,11 @@ class RegistroDelIPTApp:
                 for r in rows:
                     r_key = self._row_key(r)
                     filename, resolved_alias, data_bytes, ok = results_by_key.get(
-                        r_key, ("recurso.xml", r[2], None, False)
+                        r_key, ("recurso.xml", r[3], None, False)
                     )
                     entry_name = f"{cfg['folder']}/{filename}"
                     if entry_name in used_entries:
-                        gbif_short = _sanitize_filename_part((r[1] or "")[:8])
+                        gbif_short = _sanitize_filename_part((r[2] or "")[:8])
                         stem, ext = filename.rsplit(".", 1)
                         entry_name = f"{cfg['folder']}/{stem}_{gbif_short}.{ext}"
                     used_entries.add(entry_name)
@@ -1897,10 +3365,26 @@ class RegistroDelIPTApp:
                         errores += 1
                         saved_name = ""
 
-                    row_list = list(r[:12])
-                    if resolved_alias and not row_list[2]:
-                        row_list[2] = resolved_alias
-                    writer.writerow(row_list + [saved_name])
+                    alias_val = r[3] or resolved_alias or ""
+                    writer.writerow(
+                        [
+                            r[0] or "",
+                            r[1] or "",
+                            r[2] or "",
+                            alias_val,
+                            r[4] or "",
+                            r[5] or "",
+                            r[6] or "",
+                            r[7] or "",
+                            r[8] or "",
+                            "" if r[9] is None else r[9],
+                            r[10] or "",
+                            r[11] or "",
+                            r[12] or "",
+                            r[13] or "",
+                            saved_name,
+                        ]
+                    )
 
                 zf.writestr(
                     "registro_ipt.csv", csv_buffer.getvalue().encode("utf-8-sig")
@@ -1970,11 +3454,13 @@ class RegistroDelIPTApp:
                 writer.writerow(
                     [
                         "estado",
+                        "digital_csic",
                         "codigo_dataset",
                         "nombre_del_recurso",
                         "dataset",
                         "version",
                         "tipo",
+                        "subtipo",
                         "organizacion",
                         "registros",
                         "primera_publicacion",
@@ -1983,7 +3469,25 @@ class RegistroDelIPTApp:
                         "doi",
                     ]
                 )
-                writer.writerows(r[:12] for r in selected_rows)
+                for r in selected_rows:
+                    writer.writerow(
+                        [
+                            r[0] or "",
+                            r[1] or "",
+                            r[2] or "",
+                            r[3] or "",
+                            r[4] or "",
+                            r[5] or "",
+                            r[6] or "",
+                            r[7] or "",
+                            r[8] or "",
+                            "" if r[9] is None else r[9],
+                            r[10] or "",
+                            r[11] or "",
+                            r[12] or "",
+                            r[13] or "",
+                        ]
+                    )
         except OSError as exc:
             messagebox.showerror(
                 "Error al exportar", f"No se pudo guardar el CSV:\n{exc}"
