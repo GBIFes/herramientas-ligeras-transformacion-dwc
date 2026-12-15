@@ -29,5 +29,26 @@ El resultado es un archivo ejecutable (.exe) que contiene el código precompilad
 	- No modifica el archivo original.
 	- Salida: archivo.csv  -> archivo_UUID.csv y  archivo.tsv  -> archivo_UUID.tsv.
 
+**VisorJSON** Lee documentos JSON y los visualiza como si se tratase de una base de datos relacional. Permite exportas a CSV.
+
+**RegistroDelIPT** Consulta los datasets publicados en el IPT GEBIF.ES y permite salvar los eml de los dataset seleccionados en un archivo ZIP. Se emplea para suministrar a Digital.CSIC los dataset publicados por los Institutos del CSIC.
+
+**VisorJSON** Lee documentos JSON y los visualiza como si se tratase de una base de datos relacional. Permite exportas a CSV.
+
+**ParserScientificNames** Toma un archivo de texto o csv que tenga una columna con nombres científico y los divide en sus partes constitutivas salvándolo en oreo archivo csv con columnas con nombres que comienzan con P- indicando que son resultado de la división por algoritmo y otras que comienzan con gbif_ que indican el contenido buscado en gbif.org. Permite validad la atomización de los nombres sin pérdida de información. 
+
+**Metages** varios programas para buscar instituciones en diversas bases de datos:
+	DiSSCo
+	GrSciColl
+	IndexHerbariorum
+	LifeWatch
+	OBIS
+	OpenAlex
+	ROR
+	WikiData
+
+**IPT-Transformer** Editor de tablas de datos para arreglarlas a los formatos DwC-A con herramientas para partir tablas y dividir campos (Rangos altitudinales y Fechas) Está en periodo de desarrollo
+
+
 ¡¡En continuo desarrollo!!, se gradecen comentarios, correcciones y sugerencias de nuevas funcionalidades.
 
