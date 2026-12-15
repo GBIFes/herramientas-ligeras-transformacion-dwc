@@ -1,15 +1,16 @@
 """
 ipt_viewer.py
-==============
+=============
 Visor en esquema de estrella con herramientas de inspección estructural,
 mapeo dinámico, doble clic en cabeceras para reestructuración/análisis
 y exportación a formatos tabulares, Excel y Access.
 """
 
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
 from dwc_manager import get_term_metadata, get_terms_for_type
 from ipt_dialogs import MultiRecordSplitterDialog
+from ipt_derived_columns import DerivedColumnDialog
 from ipt_export import export_project, open_directory
 from ipt_model import UNMAPPED, hierarchy_entries
 
@@ -43,14 +44,14 @@ class ToolTip:
         text = self.text_func()
         if not text or self.tipwindow:
             return
-        
+
         x = self.widget.winfo_rootx() + 10
         y = self.widget.winfo_rooty() + self.widget.winfo_height() + 5
-        
+
         self.tipwindow = tw = tk.Toplevel(self.widget)
         tw.wm_overrideredirect(True)
         tw.wm_geometry(f"+{x}+{y}")
-        
+
         label = tk.Label(
             tw, text=text, justify=tk.LEFT,
             background="#fff8dc", fg="#111111", relief=tk.SOLID, borderwidth=1,
@@ -80,24 +81,24 @@ class IPTViewerWindow(tk.Frame):
         top_nav.pack(fill="x")
 
         tk.Label(top_nav, text="🌟 Visor Estrella IPT / Mapeo y Análisis Relacional", font=("Segoe UI", 10, "bold"), bg="#dcdcdc", fg="#333333").pack(side="left")
-        
+
         tk.Button(
-            top_nav, text="⬅ Volver", bg="#6c757d", fg="white", 
-            font=("Segoe UI", 9, "bold"), relief="flat", padx=8, pady=4, 
+            top_nav, text="⬅ Volver", bg="#6c757d", fg="white",
+            font=("Segoe UI", 9, "bold"), relief="flat", padx=8, pady=4,
             command=self.close_viewer
         ).pack(side="right", padx=5)
 
         # Botón de Guardado y Exportación Principal
         tk.Button(
             top_nav, text="Guardar / Exportar (TSV, Excel)", bg="#289530", fg="white",
-            font=("Segoe UI", 9, "bold"), relief="flat", padx=10, pady=4, 
+            font=("Segoe UI", 9, "bold"), relief="flat", padx=10, pady=4,
             command=self.ejecutar_guardado_exportacion
         ).pack(side="right", padx=5)
 
         # Opciones de exportación en la barra superior
         self.var_excel = tk.BooleanVar(value=False)
         self.var_access = tk.BooleanVar(value=False)
-        
+
         ttk.Checkbutton(top_nav, text="Excel (.xlsx)", variable=self.var_excel).pack(side="right", padx=5)
         # Access no estaba implementado aquí: se evita anunciar una salida ficticia.
 
@@ -134,7 +135,7 @@ class IPTViewerWindow(tk.Frame):
         self.original_file_path = original_path
         self.core_config = core_cfg
         self.extensions_config = ext_cfgs
-        
+
         for widget in self.top_container.winfo_children():
             widget.destroy()
         for tab in self.notebook_ext.winfo_children():
@@ -147,8 +148,8 @@ class IPTViewerWindow(tk.Frame):
         # 1. Panel Core
         core_cfg = datasets_config[0]
         self.core_tab_view = IPTDatasetPanel(
-            self.top_container, 
-            title=f"Core: {core_cfg['tipo']}", 
+            self.top_container,
+            title=f"Core: {core_cfg['tipo']}",
             cfg=core_cfg,
             is_core=True,
             on_row_select=self.on_core_row_selected,
@@ -213,7 +214,7 @@ class IPTViewerWindow(tk.Frame):
             )
 
             messagebox.showinfo(
-                "Exportación Exitosa", 
+                "Exportación Exitosa",
                 f"Estructura creada correctamente en:\n{ipt_transf_dir}\n\n"
                 f"• Copia original en carpeta 'Old'\n"
                 "• Tablas y mapeos guardados (project.json).\n"
@@ -243,6 +244,7 @@ class IPTDatasetPanel(tk.Frame):
         self.on_row_select = on_row_select
         self.on_structure_change = on_structure_change
         self.mapping_combos = []
+        self.sort_state = None  # (índice de columna, descendente)
 
         self.id_or_fk_col = cfg.get('id_col') if is_core else cfg.get('fk_col')
         self.self_id_col = cfg.get('self_id_col')
@@ -256,9 +258,14 @@ class IPTDatasetPanel(tk.Frame):
         header_frame.pack(fill="x", pady=(0, 3))
 
         info_txt = f"📂 {title} | {'ID Principal: ' if is_core else 'FK Core: '}{self.id_or_fk_col}  (💡 Doble clic aquí para Analizar/Reestructurar)"
-        
+
         self.lbl_title = tk.Label(header_frame, text=info_txt, font=("Segoe UI", 9, "bold"), bg="#e9ecef", fg="#1f6fb2", cursor="hand2")
         self.lbl_title.pack(side="left")
+
+        tk.Button(
+            header_frame, text="➕ Columnas derivadas...", command=self.abrir_columnas_derivadas,
+            bg="#e8eefc", fg="#1f6fb2", font=("Segoe UI", 8, "bold"), relief="groove", padx=6, pady=1
+        ).pack(side="left", padx=(10, 0))
 
         # Vincular doble clic en el título y en el marco de la cabecera
         self.lbl_title.bind("<Double-Button-1>", lambda e: self.disparar_analizador_desde_panel())
@@ -268,7 +275,7 @@ class IPTDatasetPanel(tk.Frame):
 
         if not is_core:
             tk.Button(
-                header_frame, text="🔄 Ver Todos", bg="#d9534f", fg="white", 
+                header_frame, text="🔄 Ver Todos", bg="#d9534f", fg="white",
                 font=("Segoe UI", 8, "bold"), relief="flat", padx=6, pady=2,
                 command=self.quitar_filtro_fk
             ).pack(side="right")
@@ -301,6 +308,9 @@ class IPTDatasetPanel(tk.Frame):
         if is_core:
             self.tree.bind("<<TreeviewSelect>>", self.on_tree_select)
 
+        # Edición de registros con doble clic sobre una celda.
+        self.tree.bind("<Double-Button-1>", self.editar_registro)
+
         self.setup_columns_and_mappings()
         self.actualizar_vista_tabla()
 
@@ -317,10 +327,10 @@ class IPTDatasetPanel(tk.Frame):
             )
             return
         dialog = MultiRecordSplitterDialog(
-            self.winfo_toplevel(), 
-            self.fields, 
-            self.rows, 
-            self.id_or_fk_col, 
+            self.winfo_toplevel(),
+            self.fields,
+            self.rows,
+            self.id_or_fk_col,
             dataset_name=self.cfg['tipo']
         )
         self.winfo_toplevel().wait_window(dialog)
@@ -345,6 +355,58 @@ class IPTDatasetPanel(tk.Frame):
                 if self.on_structure_change:
                     self.on_structure_change(new_ext)
 
+    def abrir_columnas_derivadas(self):
+        """Asistente independiente para derivar columnas (altitud, fecha de evento...)."""
+        dialog = DerivedColumnDialog(self, self.fields, self.rows)
+        self.wait_window(dialog)
+        if not dialog.result:
+            return
+        nuevos_headers, nuevas_filas = dialog.result
+        self.fields = list(nuevos_headers)
+        self.cfg["fields"] = list(self.fields)
+        self.cfg["mapping"] = {
+            field: term for field, term in self.cfg.get("mapping", {}).items()
+            if field in self.fields
+        }
+        for widget in self.mapping_inner_frame.winfo_children():
+            widget.destroy()
+        self.mapping_combos = []
+        self.setup_columns_and_mappings()
+        self.actualizar_filas(nuevas_filas)
+        self.mapping_inner_frame.update_idletasks()
+        self.canvas_mapping.config(scrollregion=self.canvas_mapping.bbox("all"))
+
+    def editar_registro(self, event):
+        """Edita la celda de un registro con doble clic y actualiza el dataset."""
+        item = self.tree.identify_row(event.y)
+        columna = self.tree.identify_column(event.x)
+        if not item or not columna.startswith("#"):
+            return
+        try:
+            j = int(columna[1:]) - 1
+        except ValueError:
+            return
+        valores = list(self.tree.item(item, "values"))
+        if j >= len(valores) or j >= len(self.fields):
+            return
+        nuevo = simpledialog.askstring(
+            "Editar registro",
+            f"Columna '{self.fields[j]}':",
+            initialvalue=str(valores[j]), parent=self
+        )
+        if nuevo is None:
+            return
+        try:
+            i = int(item)  # El iid es el índice de la fila en self.rows.
+        except ValueError:
+            return
+        if i >= len(self.rows):
+            return
+        self.rows[i][j] = nuevo
+        if self.cfg.get("rows") and i < len(self.cfg["rows"]) and j < len(self.cfg["rows"][i]):
+            self.cfg["rows"][i][j] = nuevo
+        self.actualizar_vista_tabla()
+
     def actualizar_filas(self, nuevas_filas):
         self.rows = [list(r) for r in nuevas_filas]
         self.cfg["rows"] = [list(r) for r in self.rows]
@@ -362,7 +424,7 @@ class IPTDatasetPanel(tk.Frame):
         for i, col_name in enumerate(self.fields):
             col_id = self.col_ids[i]
             w = max(len(str(col_name)) * 12, 160)
-            
+
             self.tree.heading(col_id, text=col_name, command=lambda idx=i, name=col_name: self.ordenar_columna(idx, name, False))
             self.tree.column(col_id, width=w, minwidth=120, anchor="w", stretch=False)
 
@@ -434,14 +496,22 @@ class IPTDatasetPanel(tk.Frame):
         self.persist_mapping()
 
     def ordenar_columna(self, col_idx, col_name, reverse):
-        try:
-            self.filtered_rows.sort(key=lambda x: (x[col_idx] == "", str(x[col_idx]).lower()), reverse=reverse)
-        except Exception:
-            self.filtered_rows.sort(key=lambda x: str(x[col_idx]).lower(), reverse=reverse)
+        self.sort_state = (col_idx, reverse)
+        self._aplicar_orden()
 
         self.actualizar_vista_tabla()
         col_id = self.col_ids[col_idx]
         self.tree.heading(col_id, text=f"{col_name} {'▲' if reverse else '▼'}", command=lambda: self.ordenar_columna(col_idx, col_name, not reverse))
+
+    def _aplicar_orden(self):
+        """Mantiene el orden elegido también tras cambiar el filtro FK."""
+        if not self.sort_state:
+            return
+        col_idx, reverse = self.sort_state
+        try:
+            self.filtered_rows.sort(key=lambda x: (x[col_idx] == "", str(x[col_idx]).lower()), reverse=reverse)
+        except Exception:
+            self.filtered_rows.sort(key=lambda x: str(x[col_idx]).lower(), reverse=reverse)
 
     def on_tree_select(self, event):
         if not self.is_core or not self.on_row_select:
@@ -464,19 +534,25 @@ class IPTDatasetPanel(tk.Frame):
         except ValueError:
             fk_col_idx = 0
         self.filtered_rows = [r for r in self.rows if str(r[fk_col_idx]) == str(core_id_val)]
+        self._aplicar_orden()
         self.actualizar_vista_tabla()
 
     def quitar_filtro_fk(self):
         self.filtered_rows = list(self.rows)
+        self._aplicar_orden()
         self.actualizar_vista_tabla()
 
     def actualizar_vista_tabla(self):
         for item in self.tree.get_children():
             self.tree.delete(item)
 
+        # iid = índice de la fila en self.rows, para que la edición con doble
+        # clic apunte a la fila correcta aunque la vista esté filtrada/ordenada.
+        posiciones = {id(r): n for n, r in enumerate(self.rows)}
+
         if not self.is_hierarchical:
             for row in self.filtered_rows:
-                self.tree.insert("", "end", values=row)
+                self.tree.insert("", "end", iid=str(posiciones.get(id(row), 0)), values=row)
         else:
             try:
                 self_id_idx = self.fields.index(self.self_id_col)
@@ -493,5 +569,6 @@ class IPTDatasetPanel(tk.Frame):
                 row = self.filtered_rows[index]
                 nodes[index] = self.tree.insert(
                     nodes.get(parent, ""), "end",
+                    iid=str(posiciones.get(id(row), index)),
                     text=str(row[self_id_idx]), values=row
                 )

@@ -13,6 +13,7 @@ from ipt_loader import inspect_file_headers, load_file_data
 from dwc_manager import get_core_types, get_extension_types
 from ipt_analyzer import IPTDatasetAnalyzer
 from ipt_dialogs import MultiRecordSplitterDialog
+from ipt_dictionary_dialog import DictionaryBrowserDialog
 from ipt_viewer import IPTViewerWindow
 from ipt_model import validate_dataset
 
@@ -52,6 +53,17 @@ class IPTWelcomeWindow(tk.Frame):
             font=("Segoe UI", 9, "bold"), relief="groove", padx=8, pady=3,
             command=self.examinar_core
         ).pack(side="left")
+
+        tk.Button(
+            file_box, text="📖 Diccionario DwC...", bg="#e8eefc", fg="#1f6fb2",
+            font=("Segoe UI", 9, "bold"), relief="groove", padx=8, pady=3,
+            command=self.abrir_diccionario
+        ).pack(side="left", padx=(10, 0))
+
+        tk.Label(
+            file_box, text="Consulta los términos DwC disponibles por tipo y actualiza el diccionario desde un JSON validado.",
+            font=("Segoe UI", 8, "italic"), fg="#888888"
+        ).pack(side="left", padx=(10, 0))
 
         params_box = tk.Frame(core_frame)
         params_box.pack(fill="x", pady=5)
@@ -101,6 +113,21 @@ class IPTWelcomeWindow(tk.Frame):
             state="disabled", command=self.procesar_y_lanzar
         )
         self.btn_cargar.pack(side="left")
+
+    def abrir_diccionario(self):
+        """Abre el visor del diccionario DwC y refresca los tipos si se actualiza."""
+        dialog = DictionaryBrowserDialog(self)
+        self.wait_window(dialog)
+        # Tras una posible actualización del diccionario, recargar los tipos
+        # disponibles en los desplegables.
+        core_types = get_core_types()
+        self.combo_core_type["values"] = core_types
+        if core_types and self.combo_core_type.get() not in core_types:
+            self.combo_core_type.set("Taxon" if "Taxon" in core_types else core_types[0])
+        ext_types = get_extension_types()
+        self.combo_ext_type["values"] = ext_types
+        if ext_types and self.combo_ext_type.get() not in ext_types:
+            self.combo_ext_type.set("EMoF" if "EMoF" in ext_types else ext_types[0])
 
     def examinar_core(self):
         path = filedialog.askopenfilename(

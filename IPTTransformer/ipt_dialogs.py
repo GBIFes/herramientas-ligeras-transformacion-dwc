@@ -25,11 +25,11 @@ class MultiRecordSplitterDialog(tk.Toplevel):
         self.headers = list(headers)
         self.rows = rows
         self.id_col = id_col
-        
+
         self.analyzer = IPTDatasetAnalyzer(headers, rows, id_col)
         self.id_idx = self.analyzer.id_idx
 
-        self.extracted_datasets = [] 
+        self.extracted_datasets = []
         self.current_core_headers = [h for h in self.headers if h.lower() != self.id_col.lower()]
         self.current_ext_headers = []
         self.clean_rows = list(rows)
@@ -40,8 +40,8 @@ class MultiRecordSplitterDialog(tk.Toplevel):
         self.resumen_analisis = self.analyzer.generar_resumen_analisis()
 
         tk.Label(
-            self, 
-            text=f"🔍 Análisis Inteligente para: '{dataset_name}' (ID: {id_col})", 
+            self,
+            text=f"🔍 Análisis Inteligente para: '{dataset_name}' (ID: {id_col})",
             font=("Segoe UI", 11, "bold"), fg="#1f6fb2"
         ).pack(anchor="w", padx=15, pady=(15, 5))
 
@@ -50,9 +50,10 @@ class MultiRecordSplitterDialog(tk.Toplevel):
             font=("Segoe UI", 9, "italic"), fg="#d9534f" if self.resumen_analisis["sugiere_jerarquia"] else "#289530"
         )
         lbl_diag.pack(anchor="w", padx=15, pady=(0, 5))
+        self.lbl_diag = lbl_diag
 
         tk.Label(
-            self, 
+            self,
             text="Seleccione los campos del panel izquierdo (Core) y muévalos al panel derecho (Extensión) para segregarlos.\n"
                  "Los campos marcados como [VARIABLE] contienen múltiples valores por ID.",
             font=("Segoe UI", 9), fg="#444444"
@@ -90,14 +91,14 @@ class MultiRecordSplitterDialog(tk.Toplevel):
 
         middle_btns_frame = tk.Frame(panels_frame, padx=10)
         middle_btns_frame.pack(side="left", fill="y")
-        
+
         tk.Button(
-            middle_btns_frame, text=" ➡️ \nMover", command=self.mover_a_extension, 
+            middle_btns_frame, text=" ➡️ \nMover", command=self.mover_a_extension,
             bg="#2196F3", fg="white", font=("Segoe UI", 9, "bold"), width=8, pady=5
         ).pack(pady=40)
 
         tk.Button(
-            middle_btns_frame, text=" ⬅️ \nRegresar", command=self.mover_a_core, 
+            middle_btns_frame, text=" ⬅️ \nRegresar", command=self.mover_a_core,
             bg="#6c757d", fg="white", font=("Segoe UI", 9, "bold"), width=8, pady=5
         ).pack(pady=5)
 
@@ -116,14 +117,14 @@ class MultiRecordSplitterDialog(tk.Toplevel):
         action_frame.pack(fill="x")
 
         tk.Button(
-            action_frame, text="⚡ Ejecutar Segregación y Salvar Rama", 
-            command=self.ejecutar_segregacion, bg="#4CAF50", fg="white", 
+            action_frame, text="⚡ Ejecutar Segregación y Salvar Rama",
+            command=self.ejecutar_segregacion, bg="#4CAF50", fg="white",
             font=("Segoe UI", 10, "bold")
         ).pack(side="left", padx=5)
 
         tk.Button(
-            action_frame, text="✅ Finalizar Asistente", 
-            command=self.destroy, bg="#1f6fb2", fg="white", 
+            action_frame, text="✅ Finalizar Asistente",
+            command=self.destroy, bg="#1f6fb2", fg="white",
             font=("Segoe UI", 10, "bold")
         ).pack(side="right", padx=5)
 
@@ -138,15 +139,14 @@ class MultiRecordSplitterDialog(tk.Toplevel):
             display_text = f"⚠️ [VARIABLE] {h}" if h in self.varying_cols else f"   {h}"
             self.lb_ext.insert(tk.END, display_text)
 
+    def _limpiar_nombre(self, raw_text):
+        return raw_text.replace("⚠️ [VARIABLE]", "").replace("   ", "").strip()
+
     def mover_a_extension(self):
         selected_indices = self.lb_core.curselection()
         if not selected_indices:
             return
-        items_to_move = []
-        for idx in selected_indices:
-            raw_text = self.lb_core.get(idx)
-            clean_name = raw_text.replace("⚠️ [VARIABLE]", "").replace("   ", "").strip()
-            items_to_move.append(clean_name)
+        items_to_move = [self._limpiar_nombre(self.lb_core.get(idx)) for idx in selected_indices]
 
         for name in items_to_move:
             if name in self.current_core_headers:
@@ -159,11 +159,7 @@ class MultiRecordSplitterDialog(tk.Toplevel):
         selected_indices = self.lb_ext.curselection()
         if not selected_indices:
             return
-        items_to_move = []
-        for idx in selected_indices:
-            raw_text = self.lb_ext.get(idx)
-            clean_name = raw_text.replace("⚠️ [VARIABLE]", "").replace("   ", "").strip()
-            items_to_move.append(clean_name)
+        items_to_move = [self._limpiar_nombre(self.lb_ext.get(idx)) for idx in selected_indices]
 
         for name in items_to_move:
             if name in self.current_ext_headers:
@@ -192,8 +188,22 @@ class MultiRecordSplitterDialog(tk.Toplevel):
         self.current_ext_headers = []
         self.analyzer = IPTDatasetAnalyzer(headers, rows, self.id_col)
         self.id_idx = self.analyzer.id_idx
+        self.recalcular_analisis()
+
+        if not self.duplicate_rows:
+            messagebox.showinfo("Normalización Completa", "¡Ya no quedan registros duplicados en esta tabla!", parent=self)
+            self.destroy()
+
+    def recalcular_analisis(self):
+        """Recalcula duplicados, columnas variables y diagnóstico tras un cambio."""
         self.duplicate_rows = self.analyzer.filtrar_duplicados()
         self.varying_cols = self.analyzer.detectar_columnas_variables(self.duplicate_rows)
+        # Refrescar el diagnóstico para que no quede obsoleto tras los cambios.
+        self.resumen_analisis = self.analyzer.generar_resumen_analisis()
+        self.lbl_diag.config(
+            text=self.resumen_analisis["diagnostico_texto"],
+            fg="#d9534f" if self.resumen_analisis["sugiere_jerarquia"] else "#289530"
+        )
         self.poblar_listas_dobles()
 
         if not self.duplicate_rows:

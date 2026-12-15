@@ -27,14 +27,18 @@ def resolver_gbif_recursivo(nombre_inicial):
 
     while cola_procesamiento:
         nombre_actual = cola_procesamiento.popleft()
-        
+
         if nombre_actual.lower() in visitados:
             continue
         visitados.add(nombre_actual.lower())
 
-        url = f"https://api.gbif.org/v1/species/match?name={nombre_actual}"
+        url = "https://api.gbif.org/v1/species/match"
         try:
-            r = requests.get(url, headers=HEADERS)
+            # params codifica el nombre (espacios, diacríticos); timeout evita
+            # bloquear la interfaz indefinidamente si GBIF no responde.
+            r = requests.get(
+                url, params={"name": nombre_actual}, headers=HEADERS, timeout=30
+            )
             r.raise_for_status()
             data = r.json()
         except Exception as e:
@@ -46,7 +50,7 @@ def resolver_gbif_recursivo(nombre_inicial):
 
         acceptedKey = data.get("acceptedUsageKey", None)
         acceptedSci = data.get("acceptedScientificName", "")
-        
+
         buscadoKey = data.get("usageKey")
         buscadoSci = data.get("scientificName")
         buscadoRank = data.get("rank")
@@ -74,7 +78,7 @@ def resolver_gbif_recursivo(nombre_inicial):
             "class": data.get("class", ""),
             "genus": data.get("genus", "")
         }
-        
+
         resultados_acumulados.append(nodo_info)
 
         # Si hay un taxón aceptado distinto, se añade a la cola recursiva
@@ -91,20 +95,25 @@ def comparar_nombres(buscado, encontrado):
         return 1
     return -1
 
-def enriquecer_dataset_core(core_rows, headers, col_nombre_idx, callback_progreso=None):
+def enriquecer_dataset_core(core_rows, headers, col_nombre_idx, callback_progreso=None,
+                            fk_col=None, fk_values=None):
     """
     Toma las filas del Core cargado, localiza la columna del nombre científico,
     ejecuta la consulta recursiva a GBIF y retorna:
       - core_enriquecido_rows: filas actualizadas o mantenidas para el Core.
       - ext_fields: cabeceras de la extensión de Identificaciones.
       - extension_identification_rows: filas estructuradas para la extensión de Identificaciones (sinonimia).
+
+    fk_col/fk_values: nombre de la columna de relación con el Core y los valores
+    de esa columna por fila; sin ellos la extensión no queda vinculada al Core.
     """
     core_enriquecido_rows = list(core_rows)
     extension_identification_rows = []
 
     ext_fields = [
-        "taxonKey", "ScientificName_GBIF", "taxonRank_GBIF", 
-        "taxonomicStatus", "acceptedNameUsage", "acceptedNameUsageID", 
+        fk_col or "coreID",
+        "taxonKey", "ScientificName_GBIF", "taxonRank_GBIF",
+        "taxonomicStatus", "acceptedNameUsage", "acceptedNameUsageID",
         "nameAccordingTo", "nameAccordingToID", "URI_nombre_buscado", "coincidencia"
     ]
 
@@ -120,6 +129,10 @@ def enriquecer_dataset_core(core_rows, headers, col_nombre_idx, callback_progres
         if not nombre:
             continue
 
+        fk_value = ""
+        if fk_values is not None and idx_row < len(fk_values):
+            fk_value = str(fk_values[idx_row])
+
         try:
             nodos = resolver_gbif_recursivo(nombre)
             if not nodos:
@@ -131,14 +144,16 @@ def enriquecer_dataset_core(core_rows, headers, col_nombre_idx, callback_progres
                 rango_gbif = datos["buscadoRank"]
                 acceptedKey = datos["acceptedKey"]
                 acceptedSci = datos["acceptedScientificName"] or sciName_gbif
-                taxonomicStatus = datos["taxonomicStatus"].replace("acepted", "accepted")
-                
+                # GBIF devuelve el estatus en mayúsculas ("ACCEPTED", "SYNONYM").
+                taxonomicStatus = datos["taxonomicStatus"].strip().lower().replace("acepted", "accepted")
+
                 uri_buscado = f"https://www.gbif.org/species/{taxonKey}" if taxonKey else ""
                 acceptedNameUsageID = f"https://www.gbif.org/species/{acceptedKey}" if acceptedKey else ""
                 coincidencia = comparar_nombres(nombre, sciName_gbif)
 
                 # Construir la fila para la Extensión de Identificación (DwC Extension)
                 ext_row = [
+                    fk_value,
                     str(taxonKey) if taxonKey else "",
                     sciName_gbif,
                     rango_gbif,
@@ -155,6 +170,8 @@ def enriquecer_dataset_core(core_rows, headers, col_nombre_idx, callback_progres
         except Exception as e:
             print(f"Error enriqueciendo '{nombre}': {e}")
 
-        time.sleep(PAUSA)
+        # Pausa solo entre llamadas reales a la API, no tras la última fila.
+        if idx_row + 1 < total:
+            time.sleep(PAUSA)
 
     return core_enriquecido_rows, ext_fields, extension_identification_rows
