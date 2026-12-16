@@ -766,27 +766,38 @@ class TemporalChartsWindow(tk.Toplevel):
             ann = st.get("annual")
             ann = ann if isinstance(ann, dict) else {}
 
-            for y_raw, row in ann.items():
-                yr = _extract_year_int(y_raw)
-                if yr is None or not isinstance(row, dict):
-                    continue
-                cit_m[yr] = cit_m.get(yr, 0) + safe_int(row.get("citations"))
-                dl_m[yr] = dl_m.get(yr, 0) + safe_int(row.get("downloads"))
-                rec_m[yr] = rec_m.get(yr, 0) + safe_int(
-                    row.get("downloaded_records")
-                )
-            for k, v in (st.get("downloads_by_year") or {}).items():
-                yr = _extract_year_int(k)
-                if yr is not None:
-                    dl_m[yr] = dl_m.get(yr, 0) + safe_int(v)
-            for k, v in (st.get("downloaded_records_by_year") or {}).items():
-                yr = _extract_year_int(k)
-                if yr is not None:
-                    rec_m[yr] = rec_m.get(yr, 0) + safe_int(v)
-            for k, v in (st.get("citations_by_year") or {}).items():
-                yr = _extract_year_int(k)
-                if yr is not None:
-                    cit_m[yr] = cit_m.get(yr, 0) + safe_int(v)
+            # FIX: «annual» y los mapas «*_by_year» contienen LAS MISMAS
+            # cifras (lo confirma el snapshot). Sumar ambas duplicaba las
+            # descargas, los registros descargados y las citas. Se usa
+            # «annual» si existe y, solo si está vacío, los mapas.
+            if ann:
+                for y_raw, row in ann.items():
+                    yr = _extract_year_int(y_raw)
+                    if yr is None or not isinstance(row, dict):
+                        continue
+                    # Un evento con año futuro es un error de resolución de
+                    # fecha: se reasigna al año en curso.
+                    now_y = datetime.now(timezone.utc).year
+                    if yr > now_y:
+                        yr = now_y
+                    cit_m[yr] = cit_m.get(yr, 0) + safe_int(row.get("citations"))
+                    dl_m[yr] = dl_m.get(yr, 0) + safe_int(row.get("downloads"))
+                    rec_m[yr] = rec_m.get(yr, 0) + safe_int(
+                        row.get("downloaded_records")
+                    )
+            else:
+                for k, v in (st.get("downloads_by_year") or {}).items():
+                    yr = _extract_year_int(k)
+                    if yr is not None:
+                        dl_m[yr] = dl_m.get(yr, 0) + safe_int(v)
+                for k, v in (st.get("downloaded_records_by_year") or {}).items():
+                    yr = _extract_year_int(k)
+                    if yr is not None:
+                        rec_m[yr] = rec_m.get(yr, 0) + safe_int(v)
+                for k, v in (st.get("citations_by_year") or {}).items():
+                    yr = _extract_year_int(k)
+                    if yr is not None:
+                        cit_m[yr] = cit_m.get(yr, 0) + safe_int(v)
 
             # Publicación: solo el año de la PRIMERA publicación (uuid nuevo).
             activity: set[int] = set()
@@ -1002,6 +1013,17 @@ class TemporalChartsWindow(tk.Toplevel):
                         fill=bar_color,
                         outline="",
                     )
+                    # Etiqueta de valor sobre la barra (solo si hay pocos
+                    # años y no es una serie agrupada, para no saturar).
+                    if n <= 40:
+                        txt = f"{int(v):,}".replace(",", ".")
+                        canvas.create_text(
+                            cx,
+                            max(pt + ph - bh - 7, 8),
+                            text=txt,
+                            font=("Segoe UI", 7),
+                            fill="#333333",
+                        )
             if idx % step_x == 0 or idx == n - 1:
                 canvas.create_text(
                     cx,
@@ -1122,11 +1144,14 @@ class TemporalChartsWindow(tk.Toplevel):
                 [
                     "ambito",
                     "year",
+                    "registros_publicados",
+                    "registros_actualizados",
                     "datasets_publicados",
-                    "datasets_acumulados",
+                    "actualizaciones",
                     "citas",
-                    "descargas",
+                    "eventos_descarga",
                     "registros_descargados",
+                    "media_reg_por_descarga",
                 ]
             )
             for r in self._yearly_rows:
@@ -1134,11 +1159,14 @@ class TemporalChartsWindow(tk.Toplevel):
                     [
                         self._scope_label,
                         r["year"],
-                        r["pub"],
-                        r["cum"],
-                        r["cit"],
-                        r["dl"],
-                        r["rec"],
+                        int(r["pub_rec"]),
+                        int(r["upd_rec"]),
+                        int(r["pub_n"]),
+                        int(r["upd_n"]),
+                        int(r["cit"]),
+                        int(r["dl"]),
+                        int(r["rec_dl"]),
+                        f"{r['avg']:.1f}".replace(".", ","),
                     ]
                 )
         messagebox.showinfo(

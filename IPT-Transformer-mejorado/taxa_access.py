@@ -8,7 +8,10 @@ Microsoft Access (.accdb) e invoca la creación automática de formularios.
 import os
 import sys
 from tkinter import messagebox, filedialog
-import win32com.client
+try:
+    import win32com.client
+except ImportError:
+    win32com = None
 
 try:
     import pyodbc
@@ -40,10 +43,11 @@ def export_to_access(parent, fields, rows, default_filename="taxonomia.accdb"):
     Pide la ruta de destino y exporta la tabla de datos taxonómicos parseados
     a Access, generando tablas y formularios interactivos de navegación.
     """
-    if sys.platform != "win32" or pyodbc is None:
+    if sys.platform != "win32" or pyodbc is None or win32com is None:
         messagebox.showerror(
             "Exportar a Access",
-            "La exportación a Access solo funciona en Windows y requiere tener instalado 'pyodbc'.",
+            "La exportación a Access solo funciona en Windows y requiere "
+            "'pyodbc', 'pywin32' y Microsoft Access Database Engine.",
             parent=parent
         )
         return
@@ -76,7 +80,19 @@ def export_to_access(parent, fields, rows, default_filename="taxonomia.accdb"):
         return
 
     # Normalizar nombres de columnas para que sean totalmente compatibles con Access
-    safe_fields = [f.replace("-", "_").replace(" ", "_")[:64] for f in fields]
+    safe_fields = [f.replace("-", "_").replace(" ", "_").replace(".", "_")[:64] for f in fields]
+    if len(set(safe_fields)) != len(safe_fields):
+        # El truncado a 64 caracteres puede generar colisiones; se resuelven con sufijo.
+        seen = {}
+        unique = []
+        for name in safe_fields:
+            if name in seen:
+                seen[name] += 1
+                unique.append(f"{name}_{seen[name]}")
+            else:
+                seen[name] = 0
+                unique.append(name)
+        safe_fields = unique
 
     conn = pyodbc.connect(f"Driver={{{ODBC_DRIVER}}};DBQ={path};", autocommit=False)
     try:
@@ -87,7 +103,12 @@ def export_to_access(parent, fields, rows, default_filename="taxonomia.accdb"):
 
         sql = f"INSERT INTO [taxonomia_parseada] VALUES ({','.join(['?'] * len(safe_fields))})"
         for k in range(0, len(rows), 2000):
-            chunk = [tuple(r if r != "" else None for r in row) for row in rows[k:k+2000]]
+            # Conversión vacío->NULL celda a celda (antes comparaba la fila
+            # entera contra "", de modo que ningún vacío se convertía en NULL).
+            chunk = [
+                tuple(None if str(cell).strip() == "" else cell for cell in row)
+                for row in rows[k:k + 2000]
+            ]
             cur.executemany(sql, chunk)
             conn.commit()
     except Exception as e:

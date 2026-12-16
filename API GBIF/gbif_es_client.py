@@ -221,6 +221,16 @@ def _resolve_download_year(
     if dl_key in dl_year_cache:
         return dl_year_cache[dl_key]
 
+    # FIX: el downloadKey de GBIF incrusta la fecha de creación
+    # («0002296-261214114630708» → 2026-12-14), así que el año se resuelve
+    # sin llamadas adicionales a la API.
+    key_part = dl_key.split("-", 1)[1] if "-" in dl_key else ""
+    if len(key_part) >= 6 and key_part[:6].isdigit():
+        key_year = 2000 + int(key_part[:2])
+        if YEAR_MIN <= key_year <= YEAR_MAX:
+            dl_year_cache[dl_key] = key_year
+            return key_year
+
     detail, status = fetch_json(
         GBIF_GLOBAL_DOWNLOAD_DETAIL_URL.format(download_key=dl_key), timeout=12.0
     )
@@ -359,9 +369,11 @@ def fetch_dr_stats(
                 # falsear la serie; se contabiliza aparte.
                 downloads_without_date += 1
 
-        if dl_payload.get("endOfRecords", True) or len(results) < limit:
+        # FIX: GBIF limita la página a 100 resultados; comparar con el límite
+        # solicitado cortaba tras la primera página (solo eventos recientes).
+        if dl_payload.get("endOfRecords", True) or not results:
             break
-        offset += limit
+        offset += len(results)
 
     total_citations = 0
     citations_by_year: dict[int, int] = {}

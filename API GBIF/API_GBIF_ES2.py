@@ -28,9 +28,11 @@ Usa únicamente la librería estándar de Python
 from __future__ import annotations
 
 import csv
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import queue
 import re
 import socket
@@ -261,6 +263,16 @@ def _resolve_download_year(
     if dl_key in dl_year_cache:
         return dl_year_cache[dl_key]
 
+    # FIX: el downloadKey de GBIF incrusta la fecha de creación
+    # («0002296-261214114630708» → 2026-12-14 11:46:30), así que el año se
+    # resuelve sin llamadas adicionales a la API.
+    key_part = dl_key.split("-", 1)[1] if "-" in dl_key else ""
+    if len(key_part) >= 6 and key_part[:6].isdigit():
+        key_year = 2000 + int(key_part[:2])
+        if YEAR_MIN <= key_year <= YEAR_MAX:
+            dl_year_cache[dl_key] = key_year
+            return key_year
+
     if not resolve_remote_detail:
         return None
 
@@ -326,34 +338,20 @@ def fetch_dataset_download_and_citation_stats(
     downloads_by_year: dict[int, int] = {}
     downloaded_records_by_year: dict[int, int] = {}
     offset = 0
-    limit = 300
+    # RENDIMIENTO: GBIF devuelve como máximo 100 resultados por página aunque
+    # se pida más (comparar con el límite solicitado cortaba tras la primera
+    # página y toda la serie caía en el año en curso). Se calcula el número de
+    # páginas con «count» y se descargan en paralelo con un pool de hilos.
+    limit = 300  # el servidor recorta a 100; se pide margen igualmente
 
-    while True:
-        dl_payload, dl_status = fetch_json(
+    def _fetch_page(page_offset: int) -> tuple[Any, str]:
+        return fetch_json(
             GBIF_GLOBAL_DOWNLOAD_DATASET_URL.format(uuid=gbif_uuid),
-            params={"limit": limit, "offset": offset},
-            timeout=20.0,
+            params={"limit": limit, "offset": page_offset},
+            timeout=30.0,
         )
-        if not isinstance(dl_payload, dict):
-            if offset == 0:
-                return DatasetStatsRow(
-                    dataset_uid=uid,
-                    gbif_uuid=gbif_uuid,
-                    pub_year=pub_year,
-                    downloads=0,
-                    downloaded_records=0,
-                    citations=0,
-                    status=f"GBIF.org {dl_status}",
-                )
-            break
 
-        if offset == 0:
-            total_downloads = int(dl_payload.get("count", 0) or 0)
-
-        results = dl_payload.get("results", [])
-        if not isinstance(results, list) or not results:
-            break
-
+    def _process_entries(results: list[Any]) -> None:
         for entry in results:
             if not isinstance(entry, dict):
                 continue
@@ -362,6 +360,7 @@ def fetch_dataset_download_and_citation_stats(
             if rec_in_dl is None:
                 rec_in_dl = dl_obj.get("totalRecords", 0)
             rec_count = int(rec_in_dl or 0)
+            nonlocal total_downloaded_records
             total_downloaded_records += rec_count
 
             ev_year = _resolve_download_year(
@@ -375,9 +374,40 @@ def fetch_dataset_download_and_citation_stats(
                     downloaded_records_by_year.get(ev_year, 0) + rec_count
                 )
 
-        if dl_payload.get("endOfRecords", True) or len(results) < limit:
-            break
-        offset += limit
+    first_payload, first_status = _fetch_page(0)
+    if not isinstance(first_payload, dict):
+        return DatasetStatsRow(
+            dataset_uid=uid,
+            gbif_uuid=gbif_uuid,
+            pub_year=pub_year,
+            downloads=0,
+            downloaded_records=0,
+            citations=0,
+            status=f"GBIF.org {first_status}",
+        )
+
+    total_downloads = int(first_payload.get("count", 0) or 0)
+    first_results = first_payload.get("results", []) or []
+    _process_entries(first_results if isinstance(first_results, list) else [])
+    effective_page = max(len(first_results), 1)
+    end_of_records = bool(first_payload.get("endOfRecords", False))
+
+    if not end_of_records and total_downloads > len(first_results):
+        # Descarga el resto de páginas en paralelo y las procesa al vuelo.
+        max_workers = min(6, max(1, (total_downloads - len(first_results)) // effective_page))
+        with ThreadPoolExecutor(max_workers=max(max_workers, 1)) as pool:
+            futures = {
+                pool.submit(_fetch_page, off): off
+                for off in range(len(first_results), total_downloads, effective_page)
+            }
+            for future in futures:
+                try:
+                    payload, _status = future.result()
+                except Exception:  # noqa: BLE001
+                    continue  # Página fallida: se conserva el resto.
+                if isinstance(payload, dict):
+                    res = payload.get("results", []) or []
+                    _process_entries(res if isinstance(res, list) else [])
 
     total_citations = 0
     citations_by_year: dict[int, int] = {}
@@ -1141,6 +1171,139 @@ class GbifEsFullCatalogExplorerApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(80, self._poll_queue)
         self.after(200, self._load_all_facets_async)
+        # Al arrancar: si hay snapshot guardado, preguntar si visualizarlo
+        # o actualizar los datos desde la API.
+        self.after(250, self._check_saved_snapshot)
+
+    SNAPSHOT_FILENAME = "gbif_es_snapshot.json"
+
+    def _snapshot_path(self) -> Path:
+        return Path(__file__).resolve().parent / self.SNAPSHOT_FILENAME
+
+    def _check_saved_snapshot(self) -> None:
+        """Si existe un snapshot JSON guardado, pregunta si visualizarlo o
+        actualizar los datos desde GBIF. Sin snapshot, arranca con normalidad."""
+        snap_path = self._snapshot_path()
+        if not snap_path.exists():
+            return  # No hay snapshot: sigue la consulta automática.
+        self._auto_search_pending = False  # Se decide a continuación.
+        visualizar = messagebox.askyesno(
+            "Snapshot guardado encontrado",
+            "Existe un snapshot guardado:\n"
+            f"{snap_path}\n\n"
+            "SÍ  → Visualizar el snapshot guardado (sin llamar a la API).\n"
+            "NO  → Actualizar ahora los datos desde GBIF.",
+            parent=self,
+        )
+        if not visualizar:
+            self._auto_search_pending = True
+            self.after(120, self._start_search)
+            return
+        try:
+            data = self._load_snapshot_file(snap_path)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(
+                "Snapshot", f"No se pudo cargar el snapshot:\n{exc}", parent=self
+            )
+            self._auto_search_pending = True
+            self.after(120, self._start_search)
+            return
+        self._current_data = data
+        self._apply_tree_filter()
+        self.export_btn.configure(state=tk.NORMAL)
+        self.charts_btn.configure(state=tk.NORMAL)
+        self._finish_worker(
+            f"Snapshot cargado desde disco ({data['generated_at_utc']})."
+        )
+        if self._charts_window is not None and self._charts_window.winfo_exists():
+            self._charts_window.show_total_global()
+
+    def _load_snapshot_file(self, path: Path) -> dict[str, Any]:
+        """Carga un snapshot JSON del recolector y lo convierte a la
+        estructura interna (InstitutionRow / CollectionRow / DatasetRow /
+        DatasetStatsRow). Acepta claves de año como «2026» o enteros."""
+        with open(path, "r", encoding="utf-8") as fh:
+            snap = json.load(fh)
+
+        def _yi(v: Any) -> int | None:
+            try:
+                y = int(str(v)[:4])
+            except (TypeError, ValueError):
+                return None
+            return y if 1900 <= y <= 2100 else None
+
+        institutions = [
+            InstitutionRow(
+                uid=str(i.get("uid", "")),
+                label=str(i.get("label", "")),
+                records=int(i.get("records", 0) or 0),
+            )
+            for i in snap.get("institutions", [])
+            if isinstance(i, dict)
+        ]
+        collections = [
+            CollectionRow(
+                uid=str(c.get("uid", "")),
+                institution_uid=str(c.get("institution_uid", "")),
+                label=str(c.get("label", "")),
+                records=int(c.get("records", 0) or 0),
+            )
+            for c in snap.get("collections", [])
+            if isinstance(c, dict)
+        ]
+        datasets = [
+            DatasetRow(
+                uid=str(d.get("uid", "")),
+                institution_uid=str(d.get("institution_uid", "")),
+                collection_uid=(str(d["collection_uid"]) if d.get("collection_uid") else None),
+                label=str(d.get("label", "")),
+                records=int(d.get("records", 0) or 0),
+            )
+            for d in snap.get("datasets", [])
+            if isinstance(d, dict)
+        ]
+
+        stats_by_uid: dict[str, DatasetStatsRow] = {}
+        for uid, st in (snap.get("stats_by_uid") or {}).items():
+            if not isinstance(st, dict):
+                continue
+
+            def _series(key: str, annual_key: str) -> dict[int, int]:
+                out: dict[int, int] = {}
+                for k, v in (st.get(key) or {}).items():
+                    y = _yi(k)
+                    if y is not None:
+                        out[y] = out.get(y, 0) + int(v or 0)
+                if not out:
+                    for k, row in (st.get("annual") or {}).items():
+                        y = _yi(k)
+                        if y is not None and isinstance(row, dict):
+                            out[y] = out.get(y, 0) + int(row.get(annual_key, 0) or 0)
+                return out
+
+            stats_by_uid[str(st.get("dataset_uid") or uid)] = DatasetStatsRow(
+                dataset_uid=str(st.get("dataset_uid") or uid),
+                gbif_uuid=str(st.get("gbif_uuid") or ""),
+                pub_year=_yi(st.get("pub_year")),
+                downloads=int(st.get("downloads", 0) or 0),
+                downloaded_records=int(st.get("downloaded_records", 0) or 0),
+                citations=int(st.get("citations", 0) or 0),
+                status=str(st.get("status") or "SNAPSHOT"),
+                downloads_by_year=_series("downloads_by_year", "downloads"),
+                downloaded_records_by_year=_series("downloaded_records_by_year", "downloaded_records"),
+                citations_by_year=_series("citations_by_year", "citations"),
+            )
+
+        return {
+            "query": str(snap.get("query") or ""),
+            "active_fqs": list(snap.get("fqs") or []),
+            "total_records": int(snap.get("total_records", 0) or 0),
+            "generated_at_utc": str(snap.get("generated_at_utc") or ""),
+            "institutions": institutions,
+            "collections": collections,
+            "datasets": datasets,
+            "stats_by_uid": stats_by_uid,
+        }
 
     def _on_close(self) -> None:
         """Cierre ordenado: cancela la consulta activa y detiene el bucle de cola."""
@@ -2479,7 +2642,7 @@ class GbifEsFullCatalogExplorerApp(tk.Tk):
                 if needle and needle not in inst.label.lower() and needle not in inst.uid.lower():
                     continue
                 inst_wrapped, _ = self._smart_wrap_label(inst.label, level_depth=0)
-                self.tree.insert(
+                inst_node = self.tree.insert(
                     "",
                     tk.END,
                     text=inst_wrapped,
@@ -2489,6 +2652,13 @@ class GbifEsFullCatalogExplorerApp(tk.Tk):
                     ),
                     tags=("in_row",),
                 )
+                # FIX: registrar también las filas IN en el mapa de ámbito
+                # para que al pulsarlas la ventana de gráficas no vuelva a
+                # «Total Global».
+                self._node_scope_map[inst_node] = (
+                    f"[IN {inst.uid}] {inst.label}",
+                    {ds.uid for ds in data["datasets"] if ds.institution_uid == inst.uid},
+                )
             return True
 
         if mode == "only_co":
@@ -2496,7 +2666,7 @@ class GbifEsFullCatalogExplorerApp(tk.Tk):
                 if needle and needle not in co.label.lower() and needle not in co.uid.lower():
                     continue
                 co_wrapped, _ = self._smart_wrap_label(co.label, level_depth=0)
-                self.tree.insert(
+                co_node = self.tree.insert(
                     "",
                     tk.END,
                     text=co_wrapped,
@@ -2505,6 +2675,11 @@ class GbifEsFullCatalogExplorerApp(tk.Tk):
                         "—", "—", "—", "—",
                     ),
                     tags=("co_row",),
+                )
+                # FIX: registrar también las filas CO en el mapa de ámbito.
+                self._node_scope_map[co_node] = (
+                    f"[CO {co.uid}] {co.label}",
+                    {ds.uid for ds in data["datasets"] if ds.collection_uid == co.uid},
                 )
             return True
 
