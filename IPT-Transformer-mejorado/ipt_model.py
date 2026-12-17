@@ -1,4 +1,17 @@
-"""Operaciones de datos independientes de Tkinter, comprobables sin interfaz."""
+"""
+ipt_model.py
+============
+Qué hace:
+    Implementa las operaciones puras de modelo de datos independientes de la
+    interfaz gráfica: segregación de datasets en estrella (split_dataset),
+    validación de Core y Extensiones (validate_dataset), aplicación de mapeo de
+    columnas a términos DwC (mapped_dataset) y recorrido jerárquico de filas
+    (hierarchy_entries).
+
+Quién lo llama:
+    - ipt_dialogs.py, ipt_export.py, ipt_main_viewer.py y scripts de prueba o
+      validación del modelo de datos.
+"""
 
 from collections import defaultdict
 from copy import deepcopy
@@ -45,14 +58,17 @@ def split_dataset(headers, rows, id_col, selected_cols, extension_type):
         if identifier not in by_id:
             by_id[identifier] = projected
             core.append(projected)
-        # Incluye también los IDs no duplicados y mantiene cada fila original.
         extension_rows.append(
             [identifier] + [row[i] for i in selected_indices] + [str(uuid4())]
         )
     extension = {
-        "tipo": extension_type, "fk_col": id_col, "self_id_col": record_col,
-        "self_parent_col": "", "fields": [id_col] + list(selected_cols) + [record_col],
-        "rows": extension_rows, "is_hierarchical": False,
+        "tipo": extension_type,
+        "fk_col": id_col,
+        "self_id_col": record_col,
+        "self_parent_col": "",
+        "fields": [id_col] + list(selected_cols) + [record_col],
+        "rows": extension_rows,
+        "is_hierarchical": False,
     }
     return kept, core, extension
 
@@ -83,7 +99,10 @@ def validate_dataset(cfg, is_core=False, core_ids=None):
     targets = [v for v in mapping.values() if v and v != UNMAPPED]
     if len(set(targets)) != len(targets):
         errors.append("Un término está asignado a más de una columna.")
-    output_fields = [mapping.get(f, f) if mapping.get(f) not in (None, "", UNMAPPED) else f for f in fields]
+    output_fields = [
+        mapping.get(f, f) if mapping.get(f) not in (None, "", UNMAPPED) else f
+        for f in fields
+    ]
     if len(set(f.casefold() for f in output_fields)) != len(output_fields):
         errors.append("El mapeo produce cabeceras de salida duplicadas.")
     return errors

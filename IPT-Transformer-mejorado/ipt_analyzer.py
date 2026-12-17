@@ -1,11 +1,18 @@
 """
 ipt_analyzer.py
 ===============
-Motor de análisis inteligente para detección de duplicados, columnas con
-variabilidad interna y generación de diagnósticos relacionales para Cores DwC.
+Qué hace:
+    Analiza la estructura de un dataset tabular para detectar registros con IDs
+    duplicados, identificar columnas con variabilidad interna para un mismo ID
+    y generar diagnósticos relacionales y sugerencias de normalización.
+
+Quién lo llama:
+    - ipt_dialogs.py (MultiRecordSplitterDialog) y scripts de diagnóstico o
+      validación de tablas.
 """
 
 from collections import Counter
+
 
 class IPTDatasetAnalyzer:
     """Analiza la estructura de un dataset tabular para identificar IDs duplicados,
@@ -20,7 +27,6 @@ class IPTDatasetAnalyzer:
         if any(len(row) != len(self.headers) for row in self.rows):
             raise ValueError("Todas las filas deben tener tantas celdas como cabeceras.")
 
-        # Encontrar el índice de la columna ID principal
         self.id_idx = self._encontrar_indice_id()
 
     def _encontrar_indice_id(self):
@@ -44,7 +50,6 @@ class IPTDatasetAnalyzer:
         if not duplicate_rows:
             return []
 
-        # Mapear ID -> {col_idx: set(valores)}
         mapa_valores = {}
         for r in duplicate_rows:
             if len(r) <= self.id_idx:
@@ -61,7 +66,6 @@ class IPTDatasetAnalyzer:
         for i, h in enumerate(self.headers):
             if i == self.id_idx:
                 continue
-            # Comprobar si al menos un ID tiene múltiples valores distintos para esta columna
             if any(len(col_dict.get(i, ())) > 1 for col_dict in mapa_valores.values()):
                 columnas_variables.append(h)
 
@@ -73,12 +77,17 @@ class IPTDatasetAnalyzer:
         total_dups = len(dups)
         vars_cols = self.detectar_columnas_variables(dups)
 
-        sugiere_jerarquia = len(vars_cols) > 2 or any("parent" in c.lower() or "child" in c.lower() for c in self.headers)
+        sugiere_jerarquia = len(vars_cols) > 2 or any(
+            "parent" in c.lower() or "child" in c.lower() for c in self.headers
+        )
 
         if total_dups == 0:
             diagnostico = "Dataset limpio: No se detectan registros duplicados en la clave principal."
         else:
-            diagnostico = f"Se detectaron {total_dups} registros con IDs duplicados. Se recomienda segregar columnas variables."
+            diagnostico = (
+                f"Se detectaron {total_dups} registros con IDs duplicados. "
+                "Se recomienda segregar columnas variables."
+            )
 
         return {
             "total_duplicados": total_dups,
@@ -86,5 +95,5 @@ class IPTDatasetAnalyzer:
             "ids_vacios": sum(not str(r[self.id_idx]).strip() for r in self.rows),
             "columnas_variables": vars_cols,
             "sugiere_jerarquia": sugiere_jerarquia,
-            "diagnostico_texto": diagnostico
+            "diagnostico_texto": diagnostico,
         }

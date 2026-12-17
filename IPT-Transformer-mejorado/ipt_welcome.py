@@ -1,293 +1,292 @@
 ﻿"""
 ipt_welcome.py
 ==============
-Ventana de bienvenida y carga inicial de datasets DwC-A, con soporte
-para la subida y configuración de ficheros Core y múltiples ramas (extensiones).
+Qué hace:
+    Implementa la ventana inicial de entrada de IPT-Transformer, obligando a
+    seleccionar un directorio de salida y un nombre base de salida (con
+    sugerencia automática '<archivo>IPTT') antes de avanzar al espacio de
+    trabajo, y permitiendo seleccionar un archivo de origen en los formatos
+    soportados (.xlsx, .xls, .mdb, .accdb, .csv, .txt, .zip).
+
+Quién lo llama:
+    - ipt_transformer.py al iniciar la aplicación o al cambiar la configuración
+      de salida del proyecto.
 """
 
-import os
-import traceback
+from pathlib import Path
+import re
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog, simpledialog
-from ipt_loader import inspect_file_headers, load_file_data
-from dwc_manager import get_core_types, get_extension_types
-from ipt_analyzer import IPTDatasetAnalyzer
-from ipt_dialogs import MultiRecordSplitterDialog
-from ipt_dictionary_dialog import DictionaryBrowserDialog
-from ipt_viewer import IPTViewerWindow
-from ipt_model import validate_dataset
-from ui_copy import enable_list_copy
+from tkinter import filedialog, messagebox, ttk
+
+
+SUPPORTED_FILETYPES = [
+    ("Todos los formatos compatibles", "*.xlsx *.xls *.mdb *.accdb *.csv *.txt *.zip"),
+    ("Excel", "*.xlsx *.xls"),
+    ("Access", "*.mdb *.accdb"),
+    ("CSV / TXT", "*.csv *.txt"),
+    ("ZIP", "*.zip"),
+    ("Todos los archivos", "*.*"),
+]
+
+
+def sanitize_base_name(raw_name: str) -> str:
+    """Limpia un nombre base para usarlo de forma segura en archivos y carpetas."""
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", (raw_name or "").strip())
+    cleaned = re.sub(r"\s+", "_", cleaned).strip("._")
+    return cleaned
+
+
+def suggest_iptt_name(source_path: str) -> str:
+    """Sugiere '<stem>IPTT' a partir de la ruta del archivo de entrada."""
+    stem = sanitize_base_name(Path(source_path).stem)
+    if not stem:
+        return "datasetIPTT"
+    if stem.endswith("IPTT"):
+        return stem
+    return f"{stem}IPTT"
+
 
 class IPTWelcomeWindow(tk.Frame):
-    """Pantalla inicial para la selección, inspección y carga del Core y sus Ramas."""
-    def __init__(self, root):
-        super().__init__(root, padx=20, pady=20)
-        self.root = root
-        self.core_file_path = None
-        self.core_headers = []
-        self.core_rows = []
-        self.external_extensions = [] # Lista para almacenar las ramas subidas
+    """Pantalla inicial que valida la entrada y exige directorio y nombre base."""
 
-        # Título principal
+    def __init__(self, parent, on_continue=None):
+        super().__init__(parent, padx=24, pady=20)
+        self.parent = parent
+        self.on_continue = on_continue
+
+        self.var_input_path = tk.StringVar()
+        self.var_output_dir = tk.StringVar()
+        self.var_base_name = tk.StringVar()
+        self._user_edited_base = False
+        self._updating_base_programmatically = False
+
+        self.var_base_name.trace_add("write", self._on_base_name_changed)
+
+        self._build_ui()
+
+    def _build_ui(self):
+        title_lbl = tk.Label(
+            self,
+            text="IPT-Transformer — Configuración inicial de entrada y salida",
+            font=("Segoe UI", 14, "bold"),
+            fg="#1f6fb2",
+            anchor="w",
+        )
+        title_lbl.pack(fill="x", pady=(0, 4))
+
+        subtitle_lbl = tk.Label(
+            self,
+            text=(
+                "Selecciona el archivo de datos de origen y define obligatoriamente "
+                "el directorio de salida y el nombre base (plantilla sugerida: <archivo>IPTT)."
+            ),
+            font=("Segoe UI", 9),
+            fg="#444444",
+            anchor="w",
+        )
+        subtitle_lbl.pack(fill="x", pady=(0, 16))
+
+        in_box = tk.LabelFrame(
+            self,
+            text=" 1. Archivo de entrada ",
+            font=("Segoe UI", 9, "bold"),
+            padx=12,
+            pady=10,
+        )
+        in_box.pack(fill="x", pady=(0, 12))
+
+        tk.Label(in_box, text="Archivo origen:", font=("Segoe UI", 9)).grid(
+            row=0, column=0, sticky="w", padx=(0, 8)
+        )
+        ttk.Entry(in_box, textvariable=self.var_input_path, width=72).grid(
+            row=0, column=1, sticky="ew", padx=(0, 8)
+        )
+        ttk.Button(in_box, text="Examinar...", command=self._browse_input).grid(
+            row=0, column=2
+        )
+        in_box.columnconfigure(1, weight=1)
+
+        out_box = tk.LabelFrame(
+            self,
+            text=" 2. Destino de salida obligatorio ",
+            font=("Segoe UI", 9, "bold"),
+            padx=12,
+            pady=12,
+        )
+        out_box.pack(fill="x", pady=(0, 12))
+
         tk.Label(
-            self, text="🌟 IPT-Transformer | Normalización y Mapeo Relacional", 
-            font=("Segoe UI", 14, "bold"), fg="#1f6fb2"
-        ).pack(anchor="w", pady=(0, 10))
+            out_box,
+            text="Directorio de salida *:",
+            font=("Segoe UI", 9, "bold"),
+            fg="#b3261e",
+        ).grid(row=0, column=0, sticky="w", padx=(0, 8), pady=(0, 10))
+
+        self.entry_output_dir = ttk.Entry(out_box, textvariable=self.var_output_dir, width=72)
+        self.entry_output_dir.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=(0, 10))
+        ttk.Button(out_box, text="Seleccionar carpeta...", command=self._browse_output_dir).grid(
+            row=0, column=2, pady=(0, 10)
+        )
 
         tk.Label(
-            self, text="Configure el Core y opcionalmente añada ficheros de ramas (extensiones) para construir la estrella DwC-A.",
-            font=("Segoe UI", 10), fg="#444444"
-        ).pack(anchor="w", pady=(0, 15))
+            out_box,
+            text="Nombre base de salida *:",
+            font=("Segoe UI", 9, "bold"),
+            fg="#b3261e",
+        ).grid(row=1, column=0, sticky="w", padx=(0, 8))
 
-        # --- SECCIÓN 1: CONFIGURACIÓN DEL CORE ---
-        core_frame = tk.LabelFrame(self, text=" 📂 Fichero Core (Tabla Principal) ", font=("Segoe UI", 10, "bold"), padx=15, pady=12)
-        core_frame.pack(fill="x", pady=5)
+        self.entry_base_name = ttk.Entry(out_box, textvariable=self.var_base_name, width=42)
+        self.entry_base_name.grid(row=1, column=1, sticky="w", padx=(0, 8))
 
-        file_box = tk.Frame(core_frame)
-        file_box.pack(fill="x", pady=5)
-        
-        self.lbl_core_file = tk.Label(file_box, text="Ningún archivo Core seleccionado", font=("Segoe UI", 9, "italic"), fg="#777777")
-        self.lbl_core_file.pack(side="left", padx=(0, 10))
+        ttk.Button(
+            out_box,
+            text="Sugerir <base>IPTT",
+            command=self._apply_suggested_name,
+        ).grid(row=1, column=2, sticky="ew")
 
-        tk.Button(
-            file_box, text="📁 Examinar Core...", bg="#f0f0f0", fg="#333333",
-            font=("Segoe UI", 9, "bold"), relief="groove", padx=8, pady=3,
-            command=self.examinar_core
+        self.lbl_preview = tk.Label(
+            out_box,
+            text="",
+            font=("Segoe UI", 8, "italic"),
+            fg="#2c5e2e",
+            anchor="w",
+        )
+        self.lbl_preview.grid(row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
+
+        out_box.columnconfigure(1, weight=1)
+
+        self.var_output_dir.trace_add("write", lambda *_: self._refresh_preview())
+        self.var_base_name.trace_add("write", lambda *_: self._refresh_preview())
+        self._refresh_preview()
+
+        actions = tk.Frame(self, pady=8)
+        actions.pack(fill="x", side="bottom")
+
+        tk.Label(
+            actions,
+            text="* Campos obligatorios para continuar",
+            font=("Segoe UI", 8),
+            fg="#666666",
         ).pack(side="left")
 
-        tk.Button(
-            file_box, text="📖 Diccionario DwC...", bg="#e8eefc", fg="#1f6fb2",
-            font=("Segoe UI", 9, "bold"), relief="groove", padx=8, pady=3,
-            command=self.abrir_diccionario
-        ).pack(side="left", padx=(10, 0))
-
-        tk.Label(
-            file_box, text="Consulta los términos DwC disponibles por tipo y actualiza el diccionario desde un JSON validado.",
-            font=("Segoe UI", 8, "italic"), fg="#888888"
-        ).pack(side="left", padx=(10, 0))
-
-        params_box = tk.Frame(core_frame)
-        params_box.pack(fill="x", pady=5)
-
-        tk.Label(params_box, text="Tipo de Core:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 5))
-        core_types = get_core_types()
-        self.combo_core_type = ttk.Combobox(params_box, values=core_types, state="readonly", width=18)
-        if core_types:
-            self.combo_core_type.set("Taxon" if "Taxon" in core_types else core_types[0])
-        self.combo_core_type.pack(side="left", padx=(0, 15))
-
-        tk.Label(params_box, text="Columna ID Principal:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 5))
-        self.combo_id_col = ttk.Combobox(params_box, values=[], state="readonly", width=20)
-        self.combo_id_col.pack(side="left")
-
-        # --- SECCIÓN 2: GESTIÓN DE RAMAS / EXTENSIONES ---
-        ext_frame = tk.LabelFrame(self, text=" 🌿 Ramas / Extensiones Opcionales ", font=("Segoe UI", 10, "bold"), padx=15, pady=12)
-        ext_frame.pack(fill="x", pady=10)
-
-        ext_top = tk.Frame(ext_frame)
-        ext_top.pack(fill="x", pady=5)
-
-        tk.Label(ext_top, text="Tipo de Extensión:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 5))
-        ext_types = get_extension_types()
-        self.combo_ext_type = ttk.Combobox(ext_top, values=ext_types, state="readonly", width=18)
-        if ext_types:
-            self.combo_ext_type.set("EMoF" if "EMoF" in ext_types else ext_types[0])
-        self.combo_ext_type.pack(side="left", padx=(0, 15))
-
-        tk.Button(
-            ext_top, text="➕ Cargar Fichero de Rama...", bg="#e2e6ea", fg="#333333",
-            font=("Segoe UI", 9, "bold"), relief="groove", padx=8, pady=3,
-            command=self.añadir_rama_externa
-        ).pack(side="left")
-
-        # Lista visual de ramas añadidas
-        self.lb_ramas = tk.Listbox(ext_frame, height=4, font=("Segoe UI", 9))
-        self.lb_ramas.pack(fill="x", pady=5)
-        # Copiar la lista de ramas: Ctrl+C o clic derecho.
-        enable_list_copy(self.lb_ramas)
-
-        # --- BOTÓN DE ACCESO AL VISOR ---
-        btn_frame = tk.Frame(self)
-        btn_frame.pack(fill="x", pady=15)
-
-        self.btn_cargar = tk.Button(
-            btn_frame, text="🚀 Cargar Estrella Completa (Core y Ramas)", bg="#28a745", fg="white",
-            font=("Segoe UI", 10, "bold"), relief="flat", padx=15, pady=8,
-            state="disabled", command=self.procesar_y_lanzar
+        self.btn_continue = ttk.Button(
+            actions,
+            text="Continuar →",
+            command=self._on_continue_clicked,
         )
-        self.btn_cargar.pack(side="left")
+        self.btn_continue.pack(side="right")
 
-    def abrir_diccionario(self):
-        """Abre el visor del diccionario DwC y refresca los tipos si se actualiza."""
-        dialog = DictionaryBrowserDialog(self)
-        self.wait_window(dialog)
-        # Tras una posible actualización del diccionario, recargar los tipos
-        # disponibles en los desplegables.
-        core_types = get_core_types()
-        self.combo_core_type["values"] = core_types
-        if core_types and self.combo_core_type.get() not in core_types:
-            self.combo_core_type.set("Taxon" if "Taxon" in core_types else core_types[0])
-        ext_types = get_extension_types()
-        self.combo_ext_type["values"] = ext_types
-        if ext_types and self.combo_ext_type.get() not in ext_types:
-            self.combo_ext_type.set("EMoF" if "EMoF" in ext_types else ext_types[0])
+    def _on_base_name_changed(self, *_):
+        if not self._updating_base_programmatically:
+            self._user_edited_base = bool(self.var_base_name.get().strip())
 
-    def examinar_core(self):
-        path = filedialog.askopenfilename(
-            title="Seleccionar archivo Core",
-            filetypes=[("Archivos Tabulares / Texto", "*.txt *.csv *.tsv"), ("Todos los archivos", "*.*")]
+    def _browse_input(self):
+        selected = filedialog.askopenfilename(
+            parent=self.parent,
+            title="Seleccionar archivo de entrada",
+            filetypes=SUPPORTED_FILETYPES,
         )
-        if not path:
+        if not selected:
             return
+        self.var_input_path.set(selected)
 
-        try:
-            headers, preview = inspect_file_headers(path)
-            self.core_file_path = path
-            self.core_headers, self.core_rows = headers, preview
-            self.lbl_core_file.config(text=os.path.basename(path), fg="#28a745")
-            self.combo_id_col["values"] = self.core_headers
-            self.combo_id_col.set("")
-            if self.core_headers:
-                preferred = {"Taxon": "taxonID", "Event": "eventID",
-                             "Occurrence": "occurrenceID"}.get(self.combo_core_type.get())
-                for h in self.core_headers:
-                    if h.casefold() == str(preferred).casefold():
-                        self.combo_id_col.set(h)
-                        break
-                if not self.combo_id_col.get():
-                    for h in self.core_headers:
-                        if h.casefold().endswith("id"):
-                            self.combo_id_col.set(h)
-                            break
-                if not self.combo_id_col.get():
-                    self.combo_id_col.set(self.core_headers[0])
+        if not self.var_output_dir.get().strip():
+            self.var_output_dir.set(str(Path(selected).parent))
 
-            self.btn_cargar.config(state="normal")
-        except Exception as e:
-            messagebox.showerror("Error de Lectura", f"No se pudo inspeccionar el Core:\n{e}", parent=self)
+        if not self._user_edited_base or not self.var_base_name.get().strip():
+            self._set_suggested_name(suggest_iptt_name(selected))
 
-    def añadir_rama_externa(self):
-        if not self.core_file_path:
-            messagebox.showwarning("Core requerido", "Cargue primero el fichero Core.", parent=self)
-            return
-        path = filedialog.askopenfilename(
-            title="Seleccionar archivo de extensión (Rama)",
-            filetypes=[("Archivos Tabulares / Texto", "*.txt *.csv *.tsv"), ("Todos los archivos", "*.*")]
+    def _browse_output_dir(self):
+        selected = filedialog.askdirectory(
+            parent=self.parent,
+            title="Seleccionar directorio de salida",
+            initialdir=self.var_output_dir.get().strip() or None,
         )
-        if not path:
-            return
+        if selected:
+            self.var_output_dir.set(selected)
 
-        ext_type = self.combo_ext_type.get()
-        if not ext_type:
-            messagebox.showwarning("Aviso", "Seleccione un tipo de extensión válido.", parent=self)
-            return
-
+    def _set_suggested_name(self, name: str):
+        self._updating_base_programmatically = True
         try:
-            ext_headers, ext_rows = load_file_data(path)
-            if not ext_headers:
-                raise ValueError("El fichero de rama está vacío o no tiene cabeceras.")
+            self.var_base_name.set(name)
+        finally:
+            self._updating_base_programmatically = False
+        self._user_edited_base = False
 
-            # Inferir columna de relación FK basándose en el Core ID
-            candidates = [self.combo_id_col.get(), "coreID"]
-            fk_col = next((h for c in candidates for h in ext_headers
-                           if h.casefold() == c.casefold()), None)
-            if fk_col is None:
-                fk_col = simpledialog.askstring(
-                    "Columna de relación",
-                    "Escriba la cabecera que contiene los IDs del Core:\n"
-                    + ", ".join(ext_headers), parent=self
-                )
-                if fk_col is None:
-                    return
-                if fk_col not in ext_headers:
-                    raise ValueError("La columna de relación indicada no existe.")
-            self_id_col = f"{ext_type.lower()}ID"
+    def _apply_suggested_name(self):
+        source = self.var_input_path.get().strip()
+        if source:
+            self._set_suggested_name(suggest_iptt_name(source))
+        else:
+            current = sanitize_base_name(self.var_base_name.get()) or "dataset"
+            base_without_suffix = current[:-4] if current.endswith("IPTT") else current
+            self._set_suggested_name(f"{base_without_suffix}IPTT")
 
-            ext_config = {
-                "tipo": ext_type,
-                "fk_col": fk_col,
-                "self_id_col": self_id_col,
-                "self_parent_col": "",
-                "fields": ext_headers,
-                "rows": ext_rows,
-                "is_hierarchical": False
-            }
-            ext_config["source_path"] = path
+    def _refresh_preview(self):
+        out_dir = self.var_output_dir.get().strip()
+        raw_base = self.var_base_name.get().strip()
+        safe_base = sanitize_base_name(raw_base)
+        if safe_base and not safe_base.endswith("IPTT"):
+            suggested = f"{safe_base}IPTT"
+        else:
+            suggested = safe_base
 
-            self.external_extensions.append(ext_config)
-            self.lb_ramas.insert(tk.END, f"🌿 Rama [{ext_type}] -> {os.path.basename(path)} ({len(ext_rows)} registros)")
-            messagebox.showinfo("Rama Añadida", f"Se ha incorporado correctamente la rama '{ext_type}'.", parent=self)
-
-        except Exception as e:
-            messagebox.showerror("Error", f"No se pudo cargar el fichero de rama:\n{e}", parent=self)
-
-    def procesar_y_lanzar(self):
-        if not self.core_file_path:
-            return
-
-        core_type = self.combo_core_type.get()
-        id_col = self.combo_id_col.get()
-
-        if not id_col:
-            messagebox.showwarning("Aviso", "Debe seleccionar una columna para el ID principal del Core.", parent=self)
-            return
-
-        try:
-            headers, rows = load_file_data(self.core_file_path)
-            analyzer = IPTDatasetAnalyzer(headers, rows, id_col)
-            duplicados = analyzer.filtrar_duplicados()
-
-            generated_exts = []
-
-            # Si hay duplicados en el Core, ofrecemos segregación automática
-            if duplicados:
-                respuesta = messagebox.askyesno(
-                    "IDs Duplicados en Core",
-                    f"Se han detectado registros duplicados en la columna '{id_col}' del Core.\n\n"
-                    "¿Desea abrir el asistente de normalización para extraer ramas adicionales automáticamente?",
-                    parent=self
-                )
-                if respuesta:
-                    dialog = MultiRecordSplitterDialog(self.root, headers, rows, id_col, dataset_name=core_type)
-                    self.root.wait_window(dialog)
-                    if hasattr(dialog, "clean_rows") and dialog.clean_rows:
-                        rows = dialog.clean_rows
-                        headers = dialog.headers
-                    
-                    if hasattr(dialog, "extracted_datasets") and dialog.extracted_datasets:
-                        generated_exts = dialog.extracted_datasets
-
-            # Combinar ramas subidas por fichero + ramas generadas por asistente
-            all_extensions = self.external_extensions + generated_exts
-            errors = validate_dataset(
-                {"fields": headers, "rows": rows, "id_col": id_col}, is_core=True
+        if out_dir and suggested:
+            sample = Path(out_dir) / f"{suggested}_Core.tsv"
+            self.lbl_preview.config(
+                text=f"Salida prevista (plantilla): {sample}",
+                fg="#2c5e2e",
             )
-            if errors:
-                messagebox.showerror("Core no válido", "\n".join(errors), parent=self)
-                return
-            core_ids = {str(row[headers.index(id_col)]) for row in rows}
-            for extension in all_extensions:
-                errors = validate_dataset(extension, core_ids=core_ids)
-                if errors:
-                    raise ValueError(f"Extensión {extension['tipo']}: " + "\n".join(errors))
+        else:
+            self.lbl_preview.config(
+                text="Debes indicar un directorio de salida y un nombre base para habilitar la salida.",
+                fg="#b3261e",
+            )
 
-            self.abrir_visor(headers, rows, core_type, id_col, all_extensions)
+    def validate_and_build_config(self) -> dict:
+        """Valida los campos obligatorios y devuelve la configuración de salida."""
+        output_dir_str = self.var_output_dir.get().strip()
+        if not output_dir_str:
+            self.entry_output_dir.focus_set()
+            raise ValueError("Debes seleccionar un directorio de salida obligatorio.")
 
-        except Exception as e:
-            messagebox.showerror("Error", f"No se pudo procesar el dataset:\n{e}", parent=self)
+        raw_base = self.var_base_name.get().strip()
+        if not raw_base:
+            self.entry_base_name.focus_set()
+            raise ValueError("Debes indicar un nombre base obligatorio para los archivos de salida.")
 
-    def abrir_visor(self, headers, rows, core_type, id_col, ext_configs):
-        core_config = {
-            "tipo": core_type,
-            "id_col": id_col,
-            "fields": headers,
-            "rows": rows
+        safe_base = sanitize_base_name(raw_base)
+        if not safe_base:
+            self.entry_base_name.focus_set()
+            raise ValueError("El nombre base indicado no contiene caracteres válidos.")
+
+        output_dir = Path(output_dir_str)
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(f"No se puede usar o crear el directorio de salida:\n{exc}") from exc
+
+        output_prefix = safe_base if safe_base.endswith("IPTT") else f"{safe_base}IPTT"
+
+        return {
+            "source_path": self.var_input_path.get().strip(),
+            "output_dir": str(output_dir),
+            "base_name": safe_base,
+            "output_prefix": output_prefix,
         }
 
-        datasets_config = [core_config] + ext_configs
+    def _on_continue_clicked(self):
+        try:
+            config = self.validate_and_build_config()
+        except ValueError as exc:
+            messagebox.showwarning("Datos de salida incompletos", str(exc), parent=self.parent)
+            return
 
-        self.pack_forget()
-        viewer = IPTViewerWindow(self.root)
-        viewer.set_welcome(self)
-        viewer.load_datasets(datasets_config, self.core_file_path, core_config, ext_configs)
-        viewer.pack(fill="both", expand=True)
+        if callable(self.on_continue):
+            self.on_continue(config)
+        else:
+            messagebox.showinfo(
+                "Configuración validada",
+                f"Directorio: {config['output_dir']}\nNombre base (plantilla): {config['output_prefix']}",
+                parent=self.parent,
+            )

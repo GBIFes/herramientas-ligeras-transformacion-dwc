@@ -1,9 +1,21 @@
 """
 ipt_dictionary_dialog.py
 ========================
-Diálogo para consultar el diccionario Darwin Core (términos por Core y por
-Extensión, con definición y ejemplo), actualizarlo desde un JSON validado y
-refrescarlo desde internet (lista oficial de términos DwC publicada por TDWG).
+Qué hace:
+    Proporciona el visor y gestor del diccionario Darwin Core (Cores y Extensiones):
+    - Aplica formato visual a los términos según obligatoriedad (negrita para
+      mandatorios, cursiva para opcionales) y presencia en varios Cores/Extensiones
+      (color verde, combinando negrita o cursiva según el contexto).
+    - Muestra una leyenda visible de estilos y abre una ventana de ayuda con las
+      reglas de visualización, exportación IPTT y vocabularios controlados.
+    - Al pulsar/seleccionar un término abre una ventana con toda su información y
+      las ubicaciones donde aparece.
+    - Permite actualizar el diccionario desde internet (TDWG + esquemas DwC-A) o
+      desde un JSON local, conservando 'required' y creando copia de seguridad.
+
+Quién lo llama:
+    - La ventana principal y los menús de consulta de metadatos/diccionario de
+      IPT-Transformer (ipt_transformer.py y el visor principal).
 """
 
 import csv
@@ -13,50 +25,52 @@ import os
 import shutil
 import tempfile
 import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+import tkinter.font as tkfont
 import urllib.request
 import webbrowser
 
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-
-from dwc_manager import get_dictionary_path, load_dwc_database, save_dictionary, validate_dictionary
-from dwc_schemas import (
-    descargar_esquemas, URL_PAGINA_ESQUEMAS,
-    GRUPOS_EXTENSIONES, GRUPOS_POR_DEFECTO,
+from dwc_manager import (
+    get_dictionary_path,
+    get_term_locations,
+    get_term_style_spec,
+    is_term_required,
+    load_dwc_database,
+    save_dictionary,
+    validate_dictionary,
 )
-from ui_copy import enable_tree_copy, enable_label_copy
+from dwc_schemas import (
+    GRUPOS_EXTENSIONES,
+    GRUPOS_POR_DEFECTO,
+    URL_PAGINA_ESQUEMAS,
+    descargar_esquemas,
+)
+from ui_copy import enable_label_copy, enable_tree_copy
 
-# Lista oficial de términos Darwin Core publicada por TDWG (CSV legible por
-# máquina, con label, definición y ejemplos de cada término).
 FUENTE_DWC_CSV = "https://raw.githubusercontent.com/tdwg/rs.tdwg.org/master/terms/terms.csv"
 
-# Clase DwC de origen (columna organizedInClass) -> componente local donde se
-# añaden los términos que aún no existan en el diccionario.
 _CLASES_A_COMPONENTE = {
     "dwc:Occurrence": ("Cores", "Occurrence"),
     "dwc:Taxon": ("Cores", "Taxon"),
     "dwc:Event": ("Cores", "Event"),
-    "dwc:MaterialSample": ("Cores", "MaterialSample"),
-    "dwc:MaterialEntity": ("Cores", "MaterialSample"),
+    "dwc:MaterialSample": ("Extensions", "MaterialSample"),
+    "dwc:MaterialEntity": ("Extensions", "MaterialSample"),
     "dwc:MeasurementOrFact": ("Extensions", "EMoF"),
 }
 
 
 def _descargar_terminos_dwc():
-    """Descarga y parsea la lista oficial de términos DwC de TDWG.
-
-    Devuelve {nombre: {label, definition, example, clase}}. Excluye clases
-    (nombres con mayúscula inicial) y términos marcados como obsoletos.
-    """
+    """Descarga y parsea la lista oficial de términos DwC de TDWG."""
     with urllib.request.urlopen(FUENTE_DWC_CSV, timeout=30) as respuesta:
         texto = respuesta.read().decode("utf-8")
     terminos = {}
     for fila in csv.DictReader(io.StringIO(texto)):
         nombre = (fila.get("term_localName") or "").strip()
         if not nombre or nombre[0].isupper():
-            continue  # clases del vocabulario, no términos de datos
+            continue
         if (fila.get("term_deprecated") or "").strip():
-            continue  # términos retirados del estándar
+            continue
         terminos[nombre] = {
             "label": (fila.get("label") or "").strip(),
             "definition": (fila.get("rdfs_comment") or "").strip(),
@@ -68,17 +82,138 @@ def _descargar_terminos_dwc():
     return terminos
 
 
+class TermDetailDialog(tk.Toplevel):
+    """Ventana que muestra toda la información de un término seleccionado."""
+
+    def __init__(self, parent, term_name, category, component_type, meta, db):
+        super().__init__(parent)
+        self.title(f"Detalle del término — {term_name}")
+        self.geometry("760x540")
+        try:
+            self.grab_set()
+        except Exception:
+            pass
+
+        locations = get_term_locations(term_name, db=db)
+        style_spec = get_term_style_spec(
+            term_name, meta=meta, category=category, component_type=component_type, db=db
+        )
+
+        header = tk.Frame(self, padx=14, pady=10)
+        header.pack(fill="x")
+
+        title_lbl = tk.Label(
+            header,
+            text=term_name,
+            font=("Segoe UI", 13, "bold"),
+            fg=style_spec["fg"] or "#1f6fb2",
+            anchor="w",
+        )
+        title_lbl.pack(fill="x")
+        enable_label_copy(title_lbl)
+
+        status_text = (
+            f"Contexto actual: {category} / {component_type}  |  "
+            f"Obligatoriedad: {'Mandatorio' if style_spec['required'] else 'Opcional'}  |  "
+            f"Presencia en múltiples componentes: {'Sí (' + str(len(locations)) + ')' if style_spec['multi_location'] else 'No (1)'}"
+        )
+        status_lbl = tk.Label(header, text=status_text, font=("Segoe UI", 9, "italic"), fg="#444444", anchor="w")
+        status_lbl.pack(fill="x", pady=(4, 0))
+        enable_label_copy(status_lbl)
+
+        text_box = tk.Text(self, wrap="word", font=("Segoe UI", 9), padx=12, pady=10)
+        sc = ttk.Scrollbar(self, orient="vertical", command=text_box.yview)
+        text_box.configure(yscrollcommand=sc.set)
+        sc.pack(side="right", fill="y")
+        text_box.pack(fill="both", expand=True, padx=(14, 0), pady=(0, 10))
+
+        lines = [
+            f"Término (localName): {term_name}",
+            f"Etiqueta (label): {meta.get('label', term_name)}",
+            f"Nombre cualificado (qualName): {meta.get('qualName') or 'N/A'}",
+            f"Mandatorio en {component_type}: {'Sí' if style_spec['required'] else 'No (Opcional)'}",
+            "",
+            "Definición:",
+            meta.get("definition") or "Sin definición disponible.",
+            "",
+            "Ejemplo:",
+            meta.get("example") or "N/A",
+            "",
+            "Comentarios:",
+            meta.get("comments") or "Sin comentarios adicionales.",
+            "",
+            f"Aparece en {len(locations)} Core(s)/Extensión(es):",
+        ]
+        for cat, comp, c_meta in locations:
+            req_here = "Mandatorio" if is_term_required(term_name, meta=c_meta, category=cat, component_type=comp) else "Opcional"
+            lines.append(f"  • {cat} -> {comp} [{req_here}]")
+            if c_meta.get("definition") and c_meta.get("definition") != meta.get("definition"):
+                lines.append(f"      Definición en {comp}: {c_meta.get('definition')}")
+
+        text_box.insert("1.0", "\n".join(lines))
+        text_box.configure(state="disabled")
+
+        btns = tk.Frame(self, padx=14, pady=8)
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Cerrar", command=self.destroy).pack(side="right")
+
+
+class DictionaryHelpDialog(tk.Toplevel):
+    """Ventana de ayuda con la leyenda de estilos y guía de uso del visor."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Ayuda y leyenda — Diccionario Darwin Core")
+        self.geometry("760x500")
+        try:
+            self.grab_set()
+        except Exception:
+            pass
+
+        txt = tk.Text(self, wrap="word", font=("Segoe UI", 9), padx=14, pady=12)
+        sc = ttk.Scrollbar(self, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=sc.set)
+        sc.pack(side="right", fill="y")
+        txt.pack(fill="both", expand=True)
+
+        content = (
+            "LEYENDA VISUAL DE TÉRMINOS\n"
+            "• Negrita: término mandatorio (obligatorio) en el Core o Extensión actual.\n"
+            "• Cursiva: término opcional en el Core o Extensión actual.\n"
+            "• Color verde: término presente en varios Cores y/o Extensiones.\n"
+            "  - Verde + negrita: presente en varios sitios y mandatorio en este contexto.\n"
+            "  - Verde + cursiva: presente en varios sitios y opcional en este contexto.\n\n"
+            "CONSULTA DE TÉRMINOS\n"
+            "• Pulsa o haz doble clic sobre un término en la tabla para abrir su ficha "
+            "completa con toda la información y los Cores/Extensiones donde aparece.\n"
+            "• Filtra por Categoría (Cores / Extensions), Grupo, Tipo DwC-A o texto de búsqueda.\n\n"
+            "ACTUALIZACIÓN Y EXPORTACIÓN IPTT\n"
+            "• 'Actualizar desde internet...' descarga la lista oficial de TDWG y los esquemas "
+            "XML DwC-A, guardando copia de seguridad previa.\n"
+            "• La exportación genera archivos delimitados por tabulador en UTF-8, con '.' como "
+            "indicador decimal, comillas para texto y la plantilla '<base>IPTT'."
+        )
+        txt.insert("1.0", content)
+        txt.configure(state="disabled")
+
+        bottom = tk.Frame(self, padx=14, pady=8)
+        bottom.pack(fill="x")
+        ttk.Button(bottom, text="Cerrar", command=self.destroy).pack(side="right")
+
+
 class DictionaryBrowserDialog(tk.Toplevel):
     """Consulta y actualización del diccionario DwC local."""
 
     def __init__(self, parent):
         super().__init__(parent)
         self.title("📖 Diccionario Darwin Core")
-        self.geometry("980x620")
+        self.geometry("1020x660")
         try:
             self.grab_set()
         except Exception:
             pass
+
+        self._last_opened_term = None
 
         top = tk.Frame(self, padx=10, pady=8)
         top.pack(fill="x")
@@ -92,13 +227,10 @@ class DictionaryBrowserDialog(tk.Toplevel):
         combo_cat.pack(side="left", padx=(0, 10))
         combo_cat.bind("<<ComboboxSelected>>", lambda e: self.refrescar_componentes())
 
-        # Grupo de extensión: filtra el desplegable "Tipo DwC-A" cuando la
-        # categoría es Extensions (Listados Taxonómicos, Eventos y Registros,
-        # Transversales y Multimedia, Personalizadas).
         tk.Label(top, text="Grupo:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 4))
         self.var_grupo = tk.StringVar(value="Todas")
         self.combo_grupo = ttk.Combobox(
-            top, textvariable=self.var_grupo, state="readonly", width=36,
+            top, textvariable=self.var_grupo, state="readonly", width=34,
             values=["Todas"] + list(GRUPOS_EXTENSIONES)
         )
         self.combo_grupo.pack(side="left", padx=(0, 10))
@@ -107,26 +239,55 @@ class DictionaryBrowserDialog(tk.Toplevel):
         tk.Label(top, text="Tipo DwC-A:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 4))
         self.var_componente = tk.StringVar()
         self.combo_componente = ttk.Combobox(
-            top, textvariable=self.var_componente, state="readonly", width=22
+            top, textvariable=self.var_componente, state="readonly", width=20
         )
         self.combo_componente.pack(side="left", padx=(0, 10))
         self.combo_componente.bind("<<ComboboxSelected>>", lambda e: self.rellenar_tabla())
 
         tk.Label(top, text="Buscar:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 4))
         self.var_buscar = tk.StringVar()
-        entrada = ttk.Entry(top, textvariable=self.var_buscar, width=20)
+        entrada = ttk.Entry(top, textvariable=self.var_buscar, width=18)
         entrada.pack(side="left")
         self.var_buscar.trace_add("write", lambda *a: self.rellenar_tabla())
 
-        tk.Button(top, text="🌐 Actualizar desde internet...", command=self.actualizar_desde_internet,
-                  bg="#e8eefc", fg="#1f6fb2", font=("Segoe UI", 8, "bold")).pack(side="right", padx=(0, 6))
-        tk.Button(top, text="🔗 Esquemas oficiales (TDWG)...", command=self.abrir_pagina_esquemas,
-                  font=("Segoe UI", 8, "bold")).pack(side="right", padx=(0, 6))
+        tk.Button(top, text="❓ Ayuda", command=self.abrir_ayuda, font=("Segoe UI", 8, "bold")).pack(side="right", padx=(0, 4))
+        tk.Button(
+            top, text="🌐 Actualizar desde internet...", command=self.actualizar_desde_internet,
+            bg="#e8eefc", fg="#1f6fb2", font=("Segoe UI", 8, "bold")
+        ).pack(side="right", padx=(0, 6))
+        tk.Button(
+            top, text="🔗 Esquemas oficiales (TDWG)...", command=self.abrir_pagina_esquemas,
+            font=("Segoe UI", 8, "bold")
+        ).pack(side="right", padx=(0, 6))
         tk.Button(top, text="📥 Actualizar desde JSON...", command=self.actualizar_desde_json).pack(side="right")
 
-        info = tk.Label(
-            self, anchor="w", justify="left", font=("Segoe UI", 8, "italic"), fg="#666666"
-        )
+        # Leyenda visible de estilos
+        legend_bar = tk.Frame(self, padx=12, pady=4, bg="#f4f6f9")
+        legend_bar.pack(fill="x", padx=10, pady=(0, 4))
+
+        base_font = tkfont.nametofont("TkDefaultFont")
+        font_bold = tkfont.Font(family=base_font.actual("family"), size=9, weight="bold")
+        font_italic = tkfont.Font(family=base_font.actual("family"), size=9, slant="italic")
+        font_multi_bold = tkfont.Font(family=base_font.actual("family"), size=9, weight="bold")
+        font_multi_italic = tkfont.Font(family=base_font.actual("family"), size=9, slant="italic")
+
+        tk.Label(legend_bar, text="Leyenda:", font=("Segoe UI", 9, "bold"), bg="#f4f6f9").pack(side="left", padx=(0, 8))
+        tk.Label(legend_bar, text="Mandatorio", font=font_bold, bg="#f4f6f9").pack(side="left", padx=(0, 12))
+        tk.Label(legend_bar, text="Opcional", font=font_italic, bg="#f4f6f9").pack(side="left", padx=(0, 12))
+        tk.Label(
+            legend_bar, text="En varios Cores/Extensiones (mandatorio)",
+            font=font_multi_bold, fg="#1b7f3b", bg="#f4f6f9"
+        ).pack(side="left", padx=(0, 12))
+        tk.Label(
+            legend_bar, text="En varios Cores/Extensiones (opcional)",
+            font=font_multi_italic, fg="#1b7f3b", bg="#f4f6f9"
+        ).pack(side="left", padx=(0, 12))
+        tk.Label(
+            legend_bar, text="(Pulsa o doble clic en un término para ver toda su información)",
+            font=("Segoe UI", 8, "italic"), fg="#555555", bg="#f4f6f9"
+        ).pack(side="right")
+
+        info = tk.Label(self, anchor="w", justify="left", font=("Segoe UI", 8, "italic"), fg="#666666")
         info.pack(fill="x", padx=12)
         self.lbl_info = info
 
@@ -138,9 +299,11 @@ class DictionaryBrowserDialog(tk.Toplevel):
         self.tree.heading("termino", text="Término")
         self.tree.heading("definicion", text="Definición")
         self.tree.heading("ejemplo", text="Ejemplo")
-        self.tree.column("termino", width=200, minwidth=140, stretch=False, anchor="w")
+        self.tree.column("termino", width=220, minwidth=150, stretch=False, anchor="w")
         self.tree.column("definicion", width=560, anchor="w")
         self.tree.column("ejemplo", width=180, anchor="w")
+
+        self._configure_tree_tags(base_font)
 
         sc_y = ttk.Scrollbar(marco, orient="vertical", command=self.tree.yview)
         sc_x = ttk.Scrollbar(marco, orient="horizontal", command=self.tree.xview)
@@ -149,17 +312,63 @@ class DictionaryBrowserDialog(tk.Toplevel):
         sc_x.pack(side="bottom", fill="x")
         self.tree.pack(fill="both", expand=True)
 
-        # Copiar términos: Ctrl+C (selección), Ctrl+Mayús+C (tabla completa)
-        # o clic derecho para celda / columna / fila / tabla.
+        self.tree.bind("<<TreeviewSelect>>", self._on_term_selected)
+        self.tree.bind("<Double-Button-1>", self._on_term_double_click)
+
         enable_tree_copy(self.tree)
-        # Doble clic sobre la línea informativa copia su texto.
         enable_label_copy(self.lbl_info)
 
         self.db = load_dwc_database()
         self.refrescar_componentes()
 
+    def _configure_tree_tags(self, base_font):
+        fam = base_font.actual("family")
+        sz = base_font.actual("size")
+        self._tag_fonts = {
+            "req_single": tkfont.Font(family=fam, size=sz, weight="bold", slant="roman"),
+            "opt_single": tkfont.Font(family=fam, size=sz, weight="normal", slant="italic"),
+            "req_multi": tkfont.Font(family=fam, size=sz, weight="bold", slant="roman"),
+            "opt_multi": tkfont.Font(family=fam, size=sz, weight="normal", slant="italic"),
+        }
+        self.tree.tag_configure("req_single", font=self._tag_fonts["req_single"])
+        self.tree.tag_configure("opt_single", font=self._tag_fonts["opt_single"])
+        self.tree.tag_configure("req_multi", font=self._tag_fonts["req_multi"], foreground="#1b7f3b")
+        self.tree.tag_configure("opt_multi", font=self._tag_fonts["opt_multi"], foreground="#1b7f3b")
+
+    def abrir_ayuda(self):
+        DictionaryHelpDialog(self)
+
+    def _open_selected_term_detail(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        item_id = sel[0]
+        vals = self.tree.item(item_id, "values")
+        if not vals:
+            return
+        term_name = str(vals[0])
+        categoria = self.var_categoria.get()
+        componente = self.var_componente.get()
+        meta = self.db.get(categoria, {}).get(componente, {}).get("terms", {}).get(term_name, {})
+        TermDetailDialog(self, term_name, categoria, componente, meta, self.db)
+
+    def _on_term_selected(self, _event=None):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        vals = self.tree.item(sel[0], "values")
+        if not vals:
+            return
+        term_name = str(vals[0])
+        if term_name != self._last_opened_term:
+            self._last_opened_term = term_name
+            self._open_selected_term_detail()
+
+    def _on_term_double_click(self, _event=None):
+        self._last_opened_term = None
+        self._open_selected_term_detail()
+
     def abrir_pagina_esquemas(self):
-        """Abre en el navegador la página oficial de esquemas DwC-A de TDWG."""
         try:
             webbrowser.open_new_tab(URL_PAGINA_ESQUEMAS)
         except Exception as exc:
@@ -190,6 +399,7 @@ class DictionaryBrowserDialog(tk.Toplevel):
         self.rellenar_tabla()
 
     def rellenar_tabla(self):
+        self._last_opened_term = None
         self.tree.delete(*self.tree.get_children())
         categoria = self.var_categoria.get()
         componente = self.var_componente.get()
@@ -201,11 +411,26 @@ class DictionaryBrowserDialog(tk.Toplevel):
         filtro = self.var_buscar.get().strip().casefold()
         coincidencias = 0
         for termino, meta in terminos.items():
-            if filtro and filtro not in termino.casefold() and filtro not in str(meta.get("definition", "")).casefold():
+            if (
+                filtro
+                and filtro not in termino.casefold()
+                and filtro not in str(meta.get("definition", "")).casefold()
+            ):
                 continue
-            self.tree.insert("", "end", values=(
-                termino, meta.get("definition", ""), meta.get("example", "")
-            ))
+            spec = get_term_style_spec(
+                termino, meta=meta, category=categoria, component_type=componente, db=self.db
+            )
+            if spec["multi_location"]:
+                tag = "req_multi" if spec["required"] else "opt_multi"
+            else:
+                tag = "req_single" if spec["required"] else "opt_single"
+
+            self.tree.insert(
+                "",
+                "end",
+                values=(termino, meta.get("definition", ""), meta.get("example", "")),
+                tags=(tag,),
+            )
             coincidencias += 1
         self.lbl_info.config(
             text=f"{componente}: {datos.get('description', '')}  |  "
@@ -214,12 +439,7 @@ class DictionaryBrowserDialog(tk.Toplevel):
                  + (f" ({coincidencias} coincidencias)" if filtro else "")
         )
 
-    # ------------------------------------------------------------------
-    # Guardado común con copia de seguridad
-    # ------------------------------------------------------------------
-
     def _guardar_con_copia(self, data):
-        """Valida, guarda con copia de seguridad y devuelve (destino, backup)."""
         destino = get_dictionary_path()
         backup_path = None
         if os.path.exists(destino):
@@ -232,17 +452,7 @@ class DictionaryBrowserDialog(tk.Toplevel):
         save_dictionary(data)
         return destino, backup_path
 
-    # ------------------------------------------------------------------
-    # Actualización desde internet (lista oficial TDWG)
-    # ------------------------------------------------------------------
-
     def actualizar_desde_internet(self):
-        """Descarga la lista oficial de términos DwC y fusiona el diccionario.
-
-        La descarga y el análisis se hacen en un hilo para no bloquear la
-        interfaz; después se pide confirmación mostrando el recuento de
-        cambios antes de tocar el diccionario local.
-        """
         if getattr(self, "_descarga_en_curso", False):
             return
         self._descarga_en_curso = True
@@ -323,15 +533,6 @@ class DictionaryBrowserDialog(tk.Toplevel):
         messagebox.showinfo("Diccionario", mensaje, parent=self)
 
     def _fusionar_esquemas(self, esquemas):
-        """Fusiona los esquemas DwC-A en el diccionario en memoria.
-
-        - Componentes existentes: actualiza definición/ejemplo/etiqueta de
-          sus términos con los valores del esquema (con texto en español
-          cuando el esquema lo incluye) y añade los términos que falten.
-        - Componentes nuevos (p. ej. ChronometricAge, Humboldt): se crean
-          como extensiones con su descripción oficial.
-        Devuelve (actualizados, nuevos, componentes_nuevos).
-        """
         actualizados = nuevos = 0
         componentes_nuevos = []
         for (categoria, componente), (meta, terminos) in esquemas.items():
@@ -347,19 +548,19 @@ class DictionaryBrowserDialog(tk.Toplevel):
                 }
                 destino = self.db[categoria][componente]
                 componentes_nuevos.append(componente)
-            # Clasificación en grupos: la fija el esquema; si no trae, se
-            # usa la asignación por defecto sin sobrescribir la existente.
             grupo = meta.get("grupo") or GRUPOS_POR_DEFECTO.get(componente, "")
             if grupo and not destino.get("grupo"):
                 destino["grupo"] = grupo
             terminos_locales = destino.setdefault("terms", {})
             for nombre, remoto in terminos.items():
+                req_bool = str(remoto.get("required", "false")).strip().lower() in ("true", "1", "yes")
                 local = terminos_locales.get(nombre)
                 if local is None:
                     terminos_locales[nombre] = {
                         "label": remoto["label"],
                         "definition": remoto["definition"],
                         "example": remoto["example"],
+                        "required": req_bool,
                     }
                     nuevos += 1
                     continue
@@ -369,9 +570,11 @@ class DictionaryBrowserDialog(tk.Toplevel):
                     if valor and valor != local.get(campo):
                         local[campo] = valor
                         cambio = True
+                if "required" not in local or local.get("required") != req_bool:
+                    local["required"] = req_bool
+                    cambio = True
                 if cambio:
                     actualizados += 1
-        # Extensiones sin esquema propio en la descarga: clasificación fija.
         for componente, grupo in GRUPOS_POR_DEFECTO.items():
             destino = self.db.get("Extensions", {}).get(componente)
             if destino is not None and not destino.get("grupo"):
@@ -379,14 +582,6 @@ class DictionaryBrowserDialog(tk.Toplevel):
         return actualizados, nuevos, componentes_nuevos
 
     def _fusionar(self, terminos):
-        """Fusiona la lista TDWG en el diccionario en memoria.
-
-        - Términos existentes: actualiza label/definición/ejemplo con los
-          valores remotos cuando estos existen (no borra contenido local).
-        - Términos nuevos: se añaden al componente local indicado por su
-          clase DwC; si no hay componente asociado se cuentan aparte.
-        Devuelve (actualizados, nuevos, sin_componente).
-        """
         actualizados = nuevos = 0
         sin_componente = set()
         for categoria, componentes in self.db.items():
@@ -426,13 +621,10 @@ class DictionaryBrowserDialog(tk.Toplevel):
                 "label": remoto["label"] or nombre,
                 "definition": remoto["definition"],
                 "example": remoto["example"],
+                "required": False,
             }
             nuevos += 1
         return actualizados, nuevos, sin_componente
-
-    # ------------------------------------------------------------------
-    # Actualización desde un JSON local (sin conexión)
-    # ------------------------------------------------------------------
 
     def actualizar_desde_json(self):
         ruta = filedialog.askopenfilename(

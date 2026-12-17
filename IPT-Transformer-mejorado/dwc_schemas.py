@@ -1,23 +1,19 @@
 """
 dwc_schemas.py
 ==============
-Descarga y análisis de los esquemas oficiales de tablas DwC-A.
+Qué hace:
+    Descarga y analiza los esquemas XML oficiales de tablas DwC-A publicados por
+    TDWG (Cores Event, Occurrence, Taxon y extensiones oficiales) y el catálogo
+    registrado en GBIF (SpeciesProfile, Description, TypesAndSpecimen,
+    Identifier, Reference, DNADerivedData, MaterialSample, Multimedia y
+    Audiovisual), guarda una copia local en 'dwc_schemas/' y los convierte a la
+    estructura interna del diccionario DwC conservando etiquetas, definiciones
+    (con preferencia por la traducción al español), ejemplos, comentarios,
+    qualName y obligatoriedad ('required').
 
-Fuentes:
-- Esquemas mantenidos por el Darwin Core Maintenance Group (TDWG):
-  https://dwc.tdwg.org/schemas/ -> rs.tdwg.org/dwc-a/schemas
-  (Cores Event/Occurrence/Taxon y extensiones oficiales).
-- Catálogo de extensiones registrado en GBIF: https://rs.gbif.org
-  (SpeciesProfile, Description, TypesAndSpecimen, Identifier, Reference,
-  DNA Derived Data, Multimedia, Audiovisual/Audubon...).
-
-Los esquemas usan el formato de extensión de GBIF: para cada tabla Core o
-Extensión de un DwC-A describen la lista oficial de propiedades con su
-etiqueta, definición, comentarios, ejemplos y traducciones (incluido el
-español). Este módulo los descarga, los guarda tal cual en una carpeta
-local y los convierte a la estructura del diccionario DwC.
-
-Sin dependencias externas: urllib + xml.etree (biblioteca estándar).
+Quién lo llama:
+    - ipt_dictionary_dialog.py (durante la actualización desde internet) y
+      dwc_manager.py (para las constantes de grupos de extensiones).
 """
 
 import os

@@ -1,19 +1,28 @@
 """
 ipt_dialogs.py
 ==============
-Diálogos y asistentes interactivos para la configuración de Cores, Extensiones
-y el asistente de normalización inteligente con soporte de IPTDatasetAnalyzer.
+Qué hace:
+    Proporciona diálogos interactivos auxiliares para IPT-Transformer, incluido
+    el asistente iterativo de normalización y segregación de registros
+    duplicados (MultiRecordSplitterDialog) apoyado en IPTDatasetAnalyzer y
+    split_dataset.
+
+Quién lo llama:
+    - ipt_main_viewer.py y las ventanas de transformación de tablas Core.
 """
 
 import tkinter as tk
 from tkinter import messagebox, ttk
+
 from dwc_manager import get_extension_types
 from ipt_analyzer import IPTDatasetAnalyzer
 from ipt_model import split_dataset
 from ui_copy import enable_list_copy
 
+
 class MultiRecordSplitterDialog(tk.Toplevel):
     """Asistente iterativo con doble panel explícito para normalización en estrella y jerárquica."""
+
     def __init__(self, parent, headers, rows, id_col, dataset_name="Core"):
         super().__init__(parent)
         self.title(f"Asistente de Normalización DwC-A ({dataset_name})")
@@ -43,21 +52,27 @@ class MultiRecordSplitterDialog(tk.Toplevel):
         tk.Label(
             self,
             text=f"🔍 Análisis Inteligente para: '{dataset_name}' (ID: {id_col})",
-            font=("Segoe UI", 11, "bold"), fg="#1f6fb2"
+            font=("Segoe UI", 11, "bold"),
+            fg="#1f6fb2",
         ).pack(anchor="w", padx=15, pady=(15, 5))
 
         lbl_diag = tk.Label(
-            self, text=self.resumen_analisis["diagnostico_texto"],
-            font=("Segoe UI", 9, "italic"), fg="#d9534f" if self.resumen_analisis["sugiere_jerarquia"] else "#289530"
+            self,
+            text=self.resumen_analisis["diagnostico_texto"],
+            font=("Segoe UI", 9, "italic"),
+            fg="#d9534f" if self.resumen_analisis["sugiere_jerarquia"] else "#289530",
         )
         lbl_diag.pack(anchor="w", padx=15, pady=(0, 5))
         self.lbl_diag = lbl_diag
 
         tk.Label(
             self,
-            text="Seleccione los campos del panel izquierdo (Core) y muévalos al panel derecho (Extensión) para segregarlos.\n"
-                 "Los campos marcados como [VARIABLE] contienen múltiples valores por ID.",
-            font=("Segoe UI", 9), fg="#444444"
+            text=(
+                "Seleccione los campos del panel izquierdo (Core) y muévalos al panel derecho (Extensión) para segregarlos.\n"
+                "Los campos marcados como [VARIABLE] contienen múltiples valores por ID."
+            ),
+            font=("Segoe UI", 9),
+            fg="#444444",
         ).pack(anchor="w", padx=15, pady=(0, 10))
 
         top_config_frame = tk.Frame(self, bg="#f8f9fa", padx=10, pady=8, relief=tk.GROOVE, bd=1)
@@ -65,23 +80,40 @@ class MultiRecordSplitterDialog(tk.Toplevel):
 
         tk.Label(top_config_frame, text="Destino:", font=("Segoe UI", 8, "bold"), bg="#f8f9fa").pack(side="left", padx=5)
         self.dest_var = tk.StringVar(
-            value="Subdivisión Jerárquica (Misma tabla - Padre/Hijo)" if self.resumen_analisis["sugiere_jerarquia"] else "Nueva Rama de Estrella (Extensión)"
+            value="Subdivisión Jerárquica (Misma tabla - Padre/Hijo)"
+            if self.resumen_analisis["sugiere_jerarquia"]
+            else "Nueva Rama de Estrella (Extensión)"
         )
-        ttk.Radiobutton(top_config_frame, text="Rama de Estrella", variable=self.dest_var, value="Nueva Rama de Estrella (Extensión)").pack(side="left", padx=5)
+        ttk.Radiobutton(
+            top_config_frame,
+            text="Rama de Estrella",
+            variable=self.dest_var,
+            value="Nueva Rama de Estrella (Extensión)",
+        ).pack(side="left", padx=5)
         self.dest_var.set("Nueva Rama de Estrella (Extensión)")
-        tk.Label(top_config_frame, text="Jerarquías: solo visualización de relaciones existentes.",
-                 bg="#f8f9fa").pack(side="left", padx=5)
+        tk.Label(
+            top_config_frame,
+            text="Jerarquías: solo visualización de relaciones existentes.",
+            bg="#f8f9fa",
+        ).pack(side="left", padx=5)
 
         tk.Label(top_config_frame, text=" | Tipo Extensión:", font=("Segoe UI", 8, "bold"), bg="#f8f9fa").pack(side="left", padx=10)
         ext_types = get_extension_types()
         self.combo_ext_type = ttk.Combobox(top_config_frame, values=ext_types, state="readonly", width=22)
-        if ext_types: self.combo_ext_type.set("EMoF" if "EMoF" in ext_types else ext_types[0])
+        if ext_types:
+            self.combo_ext_type.set("EMoF" if "EMoF" in ext_types else ext_types[0])
         self.combo_ext_type.pack(side="left", padx=5)
 
         panels_frame = tk.Frame(self)
         panels_frame.pack(fill="both", expand=True, padx=15, pady=10)
 
-        left_box_frame = tk.LabelFrame(panels_frame, text=" 📂 Campos en Tabla Core (Disponibles) ", font=("Segoe UI", 9, "bold"), padx=8, pady=8)
+        left_box_frame = tk.LabelFrame(
+            panels_frame,
+            text=" 📂 Campos en Tabla Core (Disponibles) ",
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=8,
+        )
         left_box_frame.pack(side="left", fill="both", expand=True, padx=(0, 5))
 
         self.lb_core = tk.Listbox(left_box_frame, selectmode=tk.MULTIPLE, font=("Segoe UI", 9), exportselection=False)
@@ -94,16 +126,34 @@ class MultiRecordSplitterDialog(tk.Toplevel):
         middle_btns_frame.pack(side="left", fill="y")
 
         tk.Button(
-            middle_btns_frame, text=" ➡️ \nMover", command=self.mover_a_extension,
-            bg="#2196F3", fg="white", font=("Segoe UI", 9, "bold"), width=8, pady=5
+            middle_btns_frame,
+            text=" ➡️ \nMover",
+            command=self.mover_a_extension,
+            bg="#2196F3",
+            fg="white",
+            font=("Segoe UI", 9, "bold"),
+            width=8,
+            pady=5,
         ).pack(pady=40)
 
         tk.Button(
-            middle_btns_frame, text=" ⬅️ \nRegresar", command=self.mover_a_core,
-            bg="#6c757d", fg="white", font=("Segoe UI", 9, "bold"), width=8, pady=5
+            middle_btns_frame,
+            text=" ⬅️ \nRegresar",
+            command=self.mover_a_core,
+            bg="#6c757d",
+            fg="white",
+            font=("Segoe UI", 9, "bold"),
+            width=8,
+            pady=5,
         ).pack(pady=5)
 
-        right_box_frame = tk.LabelFrame(panels_frame, text=" 🚀 Campos hacia Nueva Extensión (Rama) ", font=("Segoe UI", 9, "bold"), padx=8, pady=8)
+        right_box_frame = tk.LabelFrame(
+            panels_frame,
+            text=" 🚀 Campos hacia Nueva Extensión (Rama) ",
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=8,
+        )
         right_box_frame.pack(side="left", fill="both", expand=True, padx=(5, 0))
 
         self.lb_ext = tk.Listbox(right_box_frame, selectmode=tk.MULTIPLE, font=("Segoe UI", 9), exportselection=False)
@@ -112,7 +162,6 @@ class MultiRecordSplitterDialog(tk.Toplevel):
         sc_ext.pack(side="right", fill="y")
         self.lb_ext.pack(side="left", fill="both", expand=True)
 
-        # Copiar nombres de campos: Ctrl+C o clic derecho.
         enable_list_copy(self.lb_core)
         enable_list_copy(self.lb_ext)
 
@@ -122,15 +171,21 @@ class MultiRecordSplitterDialog(tk.Toplevel):
         action_frame.pack(fill="x")
 
         tk.Button(
-            action_frame, text="⚡ Ejecutar Segregación y Salvar Rama",
-            command=self.ejecutar_segregacion, bg="#4CAF50", fg="white",
-            font=("Segoe UI", 10, "bold")
+            action_frame,
+            text="⚡ Ejecutar Segregación y Salvar Rama",
+            command=self.ejecutar_segregacion,
+            bg="#4CAF50",
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
         ).pack(side="left", padx=5)
 
         tk.Button(
-            action_frame, text="✅ Finalizar Asistente",
-            command=self.destroy, bg="#1f6fb2", fg="white",
-            font=("Segoe UI", 10, "bold")
+            action_frame,
+            text="✅ Finalizar Asistente",
+            command=self.destroy,
+            bg="#1f6fb2",
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
         ).pack(side="right", padx=5)
 
     def poblar_listas_dobles(self):
@@ -175,17 +230,25 @@ class MultiRecordSplitterDialog(tk.Toplevel):
 
     def ejecutar_segregacion(self):
         if not self.current_ext_headers:
-            messagebox.showwarning("Aviso", "No ha seleccionado ninguna columna para la extensión en el panel derecho.", parent=self)
+            messagebox.showwarning(
+                "Aviso",
+                "No ha seleccionado ninguna columna para la extensión en el panel derecho.",
+                parent=self,
+            )
             return
 
         try:
             headers, rows, extension = split_dataset(
-                self.headers, self.rows, self.id_col,
-                list(self.current_ext_headers), self.combo_ext_type.get()
+                self.headers,
+                self.rows,
+                self.id_col,
+                list(self.current_ext_headers),
+                self.combo_ext_type.get(),
             )
         except ValueError as exc:
             messagebox.showwarning("Normalización no aplicada", str(exc), parent=self)
             return
+
         self.extracted_datasets.append(extension)
         self.headers, self.rows, self.clean_rows = headers, rows, rows
         self.changed = True
@@ -195,19 +258,14 @@ class MultiRecordSplitterDialog(tk.Toplevel):
         self.id_idx = self.analyzer.id_idx
         self.recalcular_analisis()
 
-        if not self.duplicate_rows:
-            messagebox.showinfo("Normalización Completa", "¡Ya no quedan registros duplicados en esta tabla!", parent=self)
-            self.destroy()
-
     def recalcular_analisis(self):
         """Recalcula duplicados, columnas variables y diagnóstico tras un cambio."""
         self.duplicate_rows = self.analyzer.filtrar_duplicados()
         self.varying_cols = self.analyzer.detectar_columnas_variables(self.duplicate_rows)
-        # Refrescar el diagnóstico para que no quede obsoleto tras los cambios.
         self.resumen_analisis = self.analyzer.generar_resumen_analisis()
         self.lbl_diag.config(
             text=self.resumen_analisis["diagnostico_texto"],
-            fg="#d9534f" if self.resumen_analisis["sugiere_jerarquia"] else "#289530"
+            fg="#d9534f" if self.resumen_analisis["sugiere_jerarquia"] else "#289530",
         )
         self.poblar_listas_dobles()
 

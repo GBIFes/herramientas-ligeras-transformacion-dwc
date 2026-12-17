@@ -1,31 +1,25 @@
 """
 ipt_derived_columns.py
 ======================
-Asistente para derivar columnas nuevas a partir de una columna "verbatim".
-Casos implementados:
-  - Altitud: verbatimElevation/verbatimAltitude -> minimum/maximumElevationInMeters
-    (rangos, unidades antiguas: pies, yardas, brazas).
-  - Fecha del evento: verbatimEventDate -> eventDate (rango con "/"), year,
-    month, day, startDayOfYear, endDayOfYear según las reglas DwC:
-      * rango de días en el mismo mes: year y month rellenos, day vacío
-      * rango de meses en el mismo año: year relleno, month y day vacíos
-      * rango de años: year, month y day vacíos
-      * fecha simple: year, month y day rellenos
-    Si el valor no puede interpretarse se propone registrarlo en eventRemarks.
+Qué hace:
+    Proporciona el asistente y los intérpretes de columnas derivadas a partir de
+    columnas "verbatim" de altitud (minimum/maximumElevationInMeters, con
+    soporte de rangos y unidades como pies, yardas y brazas) y fecha de evento
+    (eventDate, year, month, day, startDayOfYear, endDayOfYear, eventRemarks),
+    permitiendo analizar propuestas, editar celdas manualmente y insertar las
+    columnas resultantes.
 
-Flujo: analizar los valores registrados -> proponer -> editar manualmente
-(doble clic) -> insertar las columnas nuevas a continuación de la original.
-Las columnas destino que ya existen no se modifican automáticamente: la vista
-previa muestra el valor existente y el propuesto entre corchetes.
+Quién lo llama:
+    - ipt_main_viewer.py y los asistentes de transformación de tablas de
+      IPT-Transformer.
 """
 
+from datetime import date, datetime
 import re
-from datetime import datetime
-
 import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog
+from tkinter import messagebox, simpledialog, ttk
 
-from ui_copy import enable_tree_copy, enable_label_copy
+from ui_copy import enable_label_copy, enable_tree_copy
 
 
 # --------------------------------------------------------------------------
@@ -82,7 +76,6 @@ def analizar_altitud(texto):
             factor, unidad = f, nombre
             break
 
-    # Números sin signo: el guion se trata como separador de rango.
     numeros = _NUM.findall(bajo)
     if not numeros:
         return "", "", "sin números"
@@ -136,7 +129,6 @@ _FORMATOS = (
 def _parsear_parte(texto):
     """Intenta interpretar una parte de fecha; devuelve (datetime, tipo, ISO)."""
     t = str(texto).strip().rstrip("Zz")
-    # Normalizar separadores habituales de hora ("06/04/1977 | 13:00").
     t_norm = re.sub(r"\s+", " ", t.replace("|", " ")).strip()
     for candidato in (t, t_norm):
         for formato, tipo in _FORMATOS:
@@ -154,17 +146,8 @@ def _parsear_parte(texto):
     return None, None, t
 
 
-def _ordinario(dt):
-    return dt.timetuple().tm_yday
-
-
 def _componentes_fecha(t):
-    """Interpreta d/m/Y, m/Y, Y con '?' como componente desconocido.
-
-    Devuelve un diccionario {year, precision, [month], [day], [day_end]} donde
-    precision es 'd', 'm' o 'y'; day_end solo aparece en rangos de días
-    (p. ej. "22-26/6/1981"). Devuelve None si no reconoce el formato.
-    """
+    """Interpreta d/m/Y, m/Y, Y con '?' como componente desconocido."""
     t = str(t).strip().replace("¿", "?")
     t = re.sub(r"\s+", " ", t).strip(" -–")
     if not t or t.strip("?") == "":
@@ -222,7 +205,6 @@ def _iso_de(comp):
 
 def _ordinal_de(comp):
     """Día del año de una fecha con día conocido, o None."""
-    from datetime import date
     if comp["precision"] != "d" or "day" not in comp:
         return None
     return date(comp["year"], comp["month"], comp["day"]).timetuple().tm_yday
@@ -236,7 +218,10 @@ def _interpretar_simple(t):
     dt, tipo, _ = _parsear_parte(t)
     if dt is None:
         return None
-    comp = {"year": dt.year, "precision": "d" if tipo in ("fecha", "fecha_hora") else ("m" if tipo == "mes" else "y")}
+    comp = {
+        "year": dt.year,
+        "precision": "d" if tipo in ("fecha", "fecha_hora") else ("m" if tipo == "mes" else "y"),
+    }
     if comp["precision"] == "d":
         comp["month"], comp["day"] = dt.month, dt.day
     elif comp["precision"] == "m":
@@ -245,36 +230,34 @@ def _interpretar_simple(t):
 
 
 def analizar_fecha_evento(texto):
-    """Interpreta un valor verbatim de fecha de evento según las reglas DwC.
-
-    Devuelve un diccionario con claves eventDate, year, month, day,
-    startDayOfYear, endDayOfYear y nota. Reglas aplicadas:
-      - '?' / '¿' indican componente desconocido (se deja la celda vacía).
-      - La conjunción "a" (también '-', '/' entre dos fechas) indica rango.
-      - Cuando hay separadores mezclados (- y /), se interpreta cuál separa
-        componentes de la fecha y cuál separa las dos fechas del rango.
-    """
+    """Interpreta un valor verbatim de fecha de evento según las reglas DwC."""
     original = str(texto).strip()
-    vacio = {c: "" for c in ("eventDate", "year", "month", "day",
-                             "startDayOfYear", "endDayOfYear")}
+    vacio = {
+        c: ""
+        for c in (
+            "eventDate",
+            "year",
+            "month",
+            "day",
+            "startDayOfYear",
+            "endDayOfYear",
+        )
+    }
     if not original:
         resultado = dict(vacio)
         resultado["nota"] = "vacío"
         return resultado
 
     t = original.replace("¿", "?")
-    # Extraer horas (pueden ser una hora o un rango "11:00-15:00").
     horas = re.findall(r"\d{1,2}:\d{2}(?::\d{2})?", t)
     t_fecha = re.sub(r"\d{1,2}:\d{2}(?::\d{2})?", " ", t)
     t_fecha = re.sub(r"\s+", " ", t_fecha).strip(" -–|")
 
-    # 1) Fecha simple (posible rango de días dentro del mismo mes).
     comp = _interpretar_simple(t_fecha)
     if comp is not None:
         resultado = dict(vacio)
         iso = _iso_de(comp)
         if "day_end" in comp:
-            # Rango de días: 22-26/6/1981 -> 1981-06-22/1981-06-26
             inicio = f"{comp['year']}-{comp['month']:02d}-{comp['day']:02d}"
             fin = f"{comp['year']}-{comp['month']:02d}-{comp['day_end']:02d}"
             resultado["eventDate"] = f"{inicio}/{fin}"
@@ -291,7 +274,6 @@ def analizar_fecha_evento(texto):
         resultado["year"] = str(comp["year"])
         if comp["precision"] == "d":
             resultado["month"] = str(comp["month"])
-
             ordinal = str(_ordinal_de(comp))
             if len(horas) == 1:
                 resultado["eventDate"] = f"{iso}T{horas[0]}"
@@ -310,8 +292,6 @@ def analizar_fecha_evento(texto):
             resultado["nota"] = "año"
         return resultado
 
-    # 2) Rango entre dos fechas: primero la conjunción "a", luego una barra,
-    #    luego un guion que separe dos fechas completas (nunca componentes).
     partes_rango = None
     for separador in (r"\s+a(?:l)?\s+", "/", r"[-–]"):
         if separador == "/":
@@ -352,7 +332,6 @@ def analizar_fecha_evento(texto):
         resultado["nota"] = nota
         return resultado
 
-    # 3) Sin interpretar: se conserva el original en eventRemarks.
     resultado = dict(vacio)
     resultado["nota"] = "sin interpretar"
     resultado["eventRemarks"] = original
@@ -370,8 +349,15 @@ def es_columna_fecha(nombre):
 CASO_ALTITUD = "Altitud (minimum/maximumElevationInMeters)"
 CASO_FECHA = "Fecha del evento (eventDate, year, month, day...)"
 
-_COLS_FECHA = ("eventDate", "year", "month", "day",
-               "startDayOfYear", "endDayOfYear", "eventRemarks")
+_COLS_FECHA = (
+    "eventDate",
+    "year",
+    "month",
+    "day",
+    "startDayOfYear",
+    "endDayOfYear",
+    "eventRemarks",
+)
 
 
 class DerivedColumnDialog(tk.Toplevel):
@@ -388,18 +374,23 @@ class DerivedColumnDialog(tk.Toplevel):
 
         self.headers = list(headers)
         self.rows = [list(r) for r in rows]
-        self.edits = {}       # (fila, columna) -> valor editado manualmente
-        self.result = None    # (nuevos_headers, nuevas_filas)
+        self.edits = {}
+        self.result = None
 
         config = tk.Frame(self, padx=10, pady=6)
         config.pack(fill="x")
 
         tk.Label(config, text="Tipo de derivación:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 4))
         self.var_caso = tk.StringVar(value=CASO_ALTITUD)
-        combo_caso = ttk.Combobox(config, textvariable=self.var_caso, state="readonly",
-                                  values=[CASO_ALTITUD, CASO_FECHA], width=42)
+        combo_caso = ttk.Combobox(
+            config,
+            textvariable=self.var_caso,
+            state="readonly",
+            values=[CASO_ALTITUD, CASO_FECHA],
+            width=42,
+        )
         combo_caso.pack(side="left", padx=(0, 12))
-        combo_caso.bind("<<ComboboxSelected>>", lambda e: self._cambio_caso())
+        combo_caso.bind("<<ComboboxSelected>>", lambda _e: self._cambio_caso())
 
         self.frame_parametros = tk.Frame(config)
         self.frame_parametros.pack(side="left")
@@ -415,25 +406,31 @@ class DerivedColumnDialog(tk.Toplevel):
 
         self.lbl_resumen = tk.Label(self, anchor="w", justify="left", font=("Segoe UI", 9, "italic"))
         self.lbl_resumen.pack(fill="x", padx=12)
-        # Doble clic copia el resumen del análisis.
         enable_label_copy(self.lbl_resumen)
 
         self.marco = tk.LabelFrame(
-            self, text=" Vista previa (doble clic en una celda propuesta para editarla) ",
-            font=("Segoe UI", 9, "bold"), padx=8, pady=8
+            self,
+            text=" Vista previa (doble clic en una celda propuesta para editarla) ",
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=8,
         )
         self.marco.pack(fill="both", expand=True, padx=10, pady=(2, 8))
 
         acciones = tk.Frame(self, padx=10, pady=8)
         acciones.pack(fill="x")
-        tk.Button(acciones, text="✅ Insertar columnas", command=self.aceptar,
-                  bg="#4CAF50", fg="white", font=("Segoe UI", 10, "bold")).pack(side="left")
+        tk.Button(
+            acciones,
+            text="✅ Insertar columnas",
+            command=self.aceptar,
+            bg="#4CAF50",
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side="left")
         tk.Button(acciones, text="Cancelar", command=self.destroy).pack(side="right")
 
         self.tree = None
         self._cambio_caso(inicial=True)
-
-    # ---------------- configuración según caso ----------------
 
     def _cambio_caso(self, inicial=False):
         for widget in self.frame_parametros.winfo_children():
@@ -480,8 +477,6 @@ class DerivedColumnDialog(tk.Toplevel):
         return [c for c in _COLS_FECHA if self.checks[c].get()]
 
     def _limpiar_preview(self):
-        """Vacía la vista previa sin destruir el widget (los comandos Tcl
-        de un Treeview destruido provocan 'invalid command name')."""
         if not self.tree:
             self.tree = ttk.Treeview(self.marco, show="headings")
             sc_y = ttk.Scrollbar(self.marco, orient="vertical", command=self.tree.yview)
@@ -493,8 +488,6 @@ class DerivedColumnDialog(tk.Toplevel):
             self.tree.bind("<Double-Button-1>", self._editar_celda)
             enable_tree_copy(self.tree)
         self.tree.delete(*self.tree.get_children())
-
-    # ---------------- análisis ----------------
 
     def analizar(self):
         origen = self.combo_origen.get()
@@ -510,7 +503,6 @@ class DerivedColumnDialog(tk.Toplevel):
             return
 
         es_fecha = self.var_caso.get() == CASO_FECHA
-        # Propuestas por valor original (solo filas con datos).
         self.propuestas = {}
         for fila in self.rows:
             clave = str(fila[idx]).strip()
@@ -523,10 +515,12 @@ class DerivedColumnDialog(tk.Toplevel):
         self.tree["columns"] = [f"c{i}" for i in range(len(encabezados))]
         for i, titulo in enumerate(encabezados):
             self.tree.heading(f"c{i}", text=titulo)
-            self.tree.column(f"c{i}",
-                             width=50 if i == 0 else (220 if i == 1 else (260 if i == len(encabezados) - 1 else 130)),
-                             stretch=(i not in (0,)))
-        self.tree.column(f"c0", stretch=False)
+            self.tree.column(
+                f"c{i}",
+                width=50 if i == 0 else (220 if i == 1 else (260 if i == len(encabezados) - 1 else 130)),
+                stretch=(i not in (0,)),
+            )
+        self.tree.column("c0", stretch=False)
 
         indices_existentes = {c: self.headers.index(c) for c in columnas if c in self.headers}
 
@@ -535,7 +529,7 @@ class DerivedColumnDialog(tk.Toplevel):
         for i, fila in enumerate(self.rows):
             clave = str(fila[idx]).strip()
             if not clave:
-                continue  # Sin datos: no se muestra ni se modifica.
+                continue
             filas_con_datos += 1
             propuesta = self.propuestas[clave]
             if propuesta.get("nota", "").startswith("sin interpretar"):
@@ -553,22 +547,29 @@ class DerivedColumnDialog(tk.Toplevel):
             nota = propuesta.get("nota", "")
             if any((i, c) in self.edits for c in columnas):
                 nota += " (editado)"
-            etiqueta = ("editado",) if "(editado)" in nota else (
-                () if nota.startswith(("ok", "rango", "fecha", "año", "vacío", "editado")) else ("sin_interpretar",))
+            etiqueta = (
+                ("editado",)
+                if "(editado)" in nota
+                else (
+                    ()
+                    if nota.startswith(("ok", "rango", "fecha", "año", "vacío", "editado"))
+                    else ("sin_interpretar",)
+                )
+            )
             self.tree.insert("", "end", iid=str(i), values=valores, tags=etiqueta)
 
         texto = f"{filas_con_datos} filas con datos, {no_interpretadas} sin interpretar."
         ya_existentes = [c for c in columnas if c in self.headers]
         if ya_existentes:
-            texto += (f"  Columnas ya existentes: {', '.join(ya_existentes)} "
-                      "(no se muestran arriba si coincide; sus celdas vacías sí se rellenan).")
+            texto += (
+                f"  Columnas ya existentes: {', '.join(ya_existentes)} "
+                "(no se muestran arriba si coincide; sus celdas vacías sí se rellenan)."
+            )
         self.lbl_resumen.config(text=texto, fg="#d9534f" if no_interpretadas else "#289530")
 
     def _propuesta_altitud(self, clave, columnas):
         minimo, maximo, nota = analizar_altitud(clave)
         return {columnas[0]: minimo, columnas[1]: maximo, "nota": nota}
-
-    # ---------------- edición ----------------
 
     def _editar_celda(self, event):
         item = self.tree.identify_row(event.y)
@@ -580,27 +581,24 @@ class DerivedColumnDialog(tk.Toplevel):
         except ValueError:
             return
         columnas = self._columnas_elegidas()
-        # Solo las celdas de columnas propuestas (no Fila ni Original ni nota).
         if col_idx < 2 or col_idx >= 2 + len(columnas):
             return
         col = columnas[col_idx - 2]
         fila_i = int(item)
         valor_actual = self.tree.set(item, f"c{col_idx}")
-        # Si la celda muestra "existente [propuesto]", se edita el propuesto.
         if "[" in valor_actual and valor_actual.endswith("]"):
             valor_actual = valor_actual[valor_actual.rindex("[") + 1:-1]
 
         nuevo = simpledialog.askstring(
             "Editar valor propuesto",
             f"Fila {fila_i + 1}, columna '{col}':",
-            initialvalue=valor_actual, parent=self
+            initialvalue=valor_actual,
+            parent=self,
         )
         if nuevo is None:
             return
         self.edits[(fila_i, col)] = nuevo.strip()
         self.analizar()
-
-    # ---------------- aceptar ----------------
 
     def aceptar(self):
         origen = self.combo_origen.get()
@@ -621,17 +619,20 @@ class DerivedColumnDialog(tk.Toplevel):
                 "Nada que insertar",
                 "Todas las columnas seleccionadas ya existen. "
                 "Solo se rellenarán las celdas vacías de esas columnas si continúas.",
-                parent=self
+                parent=self,
             )
 
-        pendientes = [v for p in self.propuestas.values()
-                      for v in [p.get("nota", "")]
-                      if v.startswith("sin interpretar")]
+        pendientes = [
+            v
+            for p in self.propuestas.values()
+            for v in [p.get("nota", "")]
+            if v.startswith("sin interpretar")
+        ]
         if pendientes:
             if not messagebox.askyesno(
                 "Valores sin interpretar",
                 f"Hay {len(pendientes)} valores sin interpretar que quedarán vacíos en las columnas nuevas.\n¿Continuar?",
-                parent=self
+                parent=self,
             ):
                 return
 
@@ -646,14 +647,10 @@ class DerivedColumnDialog(tk.Toplevel):
             nueva = list(fila)
             clave = str(fila[idx]).strip()
             propuesta = self.propuestas.get(clave, {})
-            # Columnas nuevas: insertar en orden ASCENDENTE de posición; si se
-            # insertara en orden inverso, cada inserción posterior desplazaría
-            # las celdas ya colocadas y las columnas quedarían corridas.
             for col in sorted(insertar, key=lambda c: posicion[c]):
                 editada = self.edits.get((i, col))
                 valor = editada if editada is not None else propuesta.get(col, "")
                 nueva.insert(posicion[col], valor)
-            # Columnas ya existentes: rellenar solo las celdas vacías.
             for col in duplicadas:
                 j = posicion[col]
                 if not str(nueva[j]).strip():
